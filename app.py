@@ -11,7 +11,7 @@ from stocks.alerts import channel_name, deliver, format_alert
 from stocks.config import get_settings
 from stocks.features import FEATURE_VERSION
 from stocks.indices import INDEX_SYMBOLS
-from stocks.market_hours import current_market_phase, phase_badge_color
+from stocks.market_hours import US_EASTERN, current_market_phase, next_regular_open, phase_badge_color
 from stocks.model import MIN_TRAIN_SAMPLES
 from stocks.models import ScanRequest
 from stocks.tickers import parse_watchlist
@@ -105,10 +105,20 @@ def _tv_links(col: pd.Series) -> pd.Series:
 
 # ── Market index header strip ────────────────────────────────────────────────
 
-@st.cache_data(ttl=30, show_spinner=False)
-def _index_quotes_cached() -> list:
-    """Index levels for the page header. Streamlit reruns the whole script on
-    every widget interaction, so cache to keep Yahoo requests at ~2/min.
+def _quote_cache_bucket() -> str:
+    """Cache key for the price caches below. Streamlit reruns the whole script on
+    every widget interaction; this lets a cached price live 30s in regular hours
+    but a full hour otherwise, when prices barely move and a refetch is a wasted
+    API hit."""
+    now = datetime.now(US_EASTERN)
+    if current_market_phase(now) == "REGULAR":
+        return f"rt-{int(now.timestamp() // 30)}"
+    return f"off-{now:%Y%m%d%H}"
+
+
+@st.cache_data(ttl=3600, max_entries=4, show_spinner=False)
+def _index_quotes_cached(bucket: str) -> list:
+    """Index levels for the page header, refetched once per ``bucket``.
     Failures return [] and are cached too — an outage must not re-hit the API
     on every rerun."""
     from stocks.indices import fetch_index_quotes
@@ -121,7 +131,7 @@ def _index_quotes_cached() -> list:
 def _render_index_metrics(cols) -> None:
     """Render one st.metric per index — current level, with points and percent
     up/down as the delta. Streamlit colors the delta green/red from its sign."""
-    quotes = {q["ticker"]: q for q in _index_quotes_cached()}
+    quotes = {q["ticker"]: q for q in _index_quotes_cached(_quote_cache_bucket())}
     for col, (sym, label) in zip(cols, INDEX_SYMBOLS):
         q = quotes.get(sym)
         if not q or q.get("last") is None:
@@ -146,8 +156,8 @@ def _page_header(title: str) -> None:
 
 # ── Paper trading ────────────────────────────────────────────────────────────
 
-@st.cache_data(ttl=30, show_spinner=False)
-def _position_quotes_cached(tickers: tuple) -> list:
+@st.cache_data(ttl=3600, max_entries=16, show_spinner=False)
+def _position_quotes_cached(tickers: tuple, bucket: str) -> list:
     """Live prices for held tickers, cached like the index strip so mark-to-market
     doesn't re-hit Yahoo on every rerun. Takes a tuple — cache keys must hash."""
     from stocks.paper import fetch_position_quotes
@@ -160,7 +170,7 @@ def _position_quotes_cached(tickers: tuple) -> list:
 def _last_prices(tickers) -> dict:
     """{ticker: last} for the given tickers, empty on any fetch failure."""
     unique = tuple(sorted({str(t).upper() for t in tickers if t}))
-    return {q["ticker"]: q["last"] for q in _position_quotes_cached(unique)}
+    return {q["ticker"]: q["last"] for q in _position_quotes_cached(unique, _quote_cache_bucket())}
 
 
 def _fnum(v, fmt: str = "{:,.2f}", dash: str = "—") -> str:
@@ -683,6 +693,8 @@ def _render_sidebar() -> tuple:
     st.sidebar.markdown(f"**Market:** {badge} {phase.replace('_', ' ')}")
     if phase == "CLOSED":
         st.sidebar.warning("US market is closed. Manual scans use the last session's bars.")
+    if phase != "REGULAR":
+        st.sidebar.caption(f"Next regular session opens {next_regular_open():%a %b %d, %H:%M} ET")
 
     st.sidebar.divider()
 
@@ -733,7 +745,9 @@ def _render_sidebar() -> tuple:
     allow_offhours = st.sidebar.checkbox(
         "Allow scans outside regular hours",
         value=st.session_state.allow_offhours,
-        help="When off, auto-refresh pauses outside 09:30–16:00 ET to save API calls. Manual scans always work.",
+        help="When off, scanner and Live Quotes auto-refresh pause outside 09:30–16:00 ET "
+             "on trading days (weekends and NYSE holidays included) to save API calls. "
+             "Manual scans and Fetch Quotes always work.",
     )
     st.session_state.auto_refresh = auto_refresh
     st.session_state.refresh_seconds = refresh_secs
@@ -1584,7 +1598,7 @@ sample size.
 def _page_live_quotes(storage: Storage, selected_tickers: list, allow_offhours: bool, phase: str) -> None:
     _page_header("Live Quotes")
 
-    quotes_phase_ok = phase != "CLOSED" or allow_offhours
+    quotes_phase_ok = phase == "REGULAR" or allow_offhours
 
     auto_count = None
     if quotes_phase_ok:
@@ -1602,7 +1616,7 @@ def _page_live_quotes(storage: Storage, selected_tickers: list, allow_offhours: 
         fetch_now = st.button("Fetch Quotes", disabled=not selected_tickers)
     with col2:
         badge = phase_badge_color(phase)
-        suffix = "auto-refreshes every 30s" if quotes_phase_ok else "auto-refresh paused (market closed)"
+        suffix = "auto-refreshes every 30s" if quotes_phase_ok else "auto-refresh paused outside regular hours"
         st.markdown(f"**Market:** {badge} {phase.replace('_', ' ')} — {suffix}")
 
     if fetch_now or auto_due:
@@ -1688,6 +1702,13 @@ def main() -> None:
         ["Stock Scanner", "Live Quotes"],
         label_visibility="collapsed",
     )
+
+    # Off-hours no page timer runs, so a tab left open overnight would sit idle
+    # past the open. One rerun timed just after the next open re-arms the page
+    # timers; the rerun itself scans nothing. Skipped while an order ticket is up.
+    if phase != "REGULAR" and not allow_offhours and not st.session_state.paper_dialog_open:
+        wait = next_regular_open() - datetime.now(US_EASTERN)
+        st_autorefresh(interval=int(wait.total_seconds() * 1000) + 15_000, key="market_open_wake")
 
     if page == "Stock Scanner":
         _page_scanner(
