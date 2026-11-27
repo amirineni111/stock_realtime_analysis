@@ -28,7 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from stocks.backtest import (  # noqa: E402
-    TARGET_RRS, generate_candidates, pullback_gate, regime_gate, simulate, summarize,
+    TARGET_RRS, atr_gate, generate_candidates, pullback_gate, regime_gate, simulate, summarize,
 )
 from stocks.market_hours import US_EASTERN  # noqa: E402
 from stocks.history import (  # noqa: E402
@@ -36,20 +36,95 @@ from stocks.history import (  # noqa: E402
 )
 from stocks.tickers import BENCHMARK  # noqa: E402
 
+def _feat(name: str, ok):
+    """Filter on one logged feature; a candidate without it fails closed."""
+    def keep(c) -> bool:
+        v = (c.features or {}).get(name)
+        return v is not None and ok(v)
+    return keep
+
+
+def _and(*filters):
+    return lambda c: all(f(c) for f in filters)
+
+
+_PULLBACK = pullback_gate()
+_LIVE = _and(_PULLBACK, atr_gate())
+
 # Name -> keep(candidate). "baseline" is the rule set before the pullback-entry
-# gate; "live" is what the scanner runs now. The others are comparisons: the
-# gate at other thresholds, and an EMA20-extension cap (the first idea tried —
-# it trims losses but never turned positive).
+# gate; "live" is what the scanner runs now (pullback + quiet-name gates). The
+# others are comparisons: the pullback gate at other thresholds, and an
+# EMA20-extension cap (the first idea tried — it trims losses but never turned
+# positive).
+#
+# The "pullback + ..." rows (Nov 2026) are ideas from live forward-test buckets
+# since the pullback gate went live (Sep 28 – Nov 25, ~420 trades), each only
+# ~1–1.5 SE from the rest. History before 2026-09-28 is out-of-sample for them.
+# Only atr_pct>=0.27 held up over two years; it is now part of "live".
 VARIANTS = {
     "baseline (no gate)": pullback_gate(None),
-    "live: range pos <=-0.5": pullback_gate(),
+    "live: pullback + ATR": _LIVE,
+    "pullback only": _PULLBACK,
     "range pos <=0": pullback_gate(0.0),
     "range pos <=-0.75": pullback_gate(-0.75),
     "EMA20 stretch <=1 ATR": lambda c: c.stretch_atr is None or c.stretch_atr <= 1.0,
     # Optional STOCKS_MARKET_REGIME_GATE: no trades while SPY is below its 50d average.
     "baseline + SPY>50d": regime_gate(pullback_gate(None)),
-    "live + SPY>50d": regime_gate(pullback_gate()),
+    "live + SPY>50d": regime_gate(_LIVE),
+    "pullback + rsi_dir<=38": _and(_PULLBACK, _feat("rsi_dir", lambda v: v <= 38)),
+    "pullback + hourly agrees": _and(_PULLBACK, _feat("hourly_agrees", lambda v: v == 1)),
+    "pullback + skip 12:00 ET": _and(_PULLBACK, lambda c: c.entry_dt.astimezone(US_EASTERN).hour != 12),
+    "pullback + rs_dir<=1.6": _and(_PULLBACK, _feat("rs_dir", lambda v: v <= 1.6)),
+    "pullback + atr_pct>=0.27": _and(_PULLBACK, _feat("atr_pct", lambda v: v >= 0.27)),
 }
+
+# Live forward-test buckets behind the Nov 2026 variants come from after this date.
+LIVE_IDEAS_FROM = datetime(2026, 9, 28, tzinfo=US_EASTERN)
+
+
+def _quarter(dt: datetime) -> str:
+    local = dt.astimezone(US_EASTERN)
+    return f"{local.year}Q{(local.month - 1) // 3 + 1}"
+
+
+def _stability(candidates, rr: float = 1.5) -> None:
+    """
+    Per-quarter avg R for every variant, the split at LIVE_IDEAS_FROM, and — for
+    filters on top of the pullback gate — kept-vs-dropped avg R with its standard
+    error (a filter is only worth adopting if what it drops is clearly worse).
+    """
+    base = simulate(candidates, _PULLBACK, rr=rr)
+    quarters = sorted({_quarter(t.entry_dt) for t in base})
+    print(f"\n=== Stability at {rr:.1f}R: avg R by quarter (n) ===")
+    print(f"  {'':24s}" + "".join(f"{q:>13s}" for q in quarters) + "   pre-9/28   post-9/28")
+    for name, keep in VARIANTS.items():
+        trades = simulate(candidates, keep, rr=rr)
+        cells = []
+        for q in quarters:
+            s = summarize([t for t in trades if _quarter(t.entry_dt) == q], rr)
+            cells.append(f"{s['avg_r']:+.3f}({s['n']:3d})" if s.get("n") else f"{'-':>12s}")
+        pre = summarize([t for t in trades if t.entry_dt < LIVE_IDEAS_FROM], rr)
+        post = summarize([t for t in trades if t.entry_dt >= LIVE_IDEAS_FROM], rr)
+        fmt = lambda s: f"{s['avg_r']:+.3f}({s['n']})" if s.get("n") else "-"
+        print(f"  {name:24s}" + "".join(f"{c:>13s}" for c in cells)
+              + f"   {fmt(pre):>9s}   {fmt(post):>9s}")
+
+    base_ids = {id(t) for t in base}
+    print(f"\n=== Filters on the pullback gate at {rr:.1f}R: kept vs dropped ===")
+    for name, keep in VARIANTS.items():
+        if not name.startswith(("pullback + ", "live")):
+            continue
+        kept = [t for t in simulate(candidates, keep, rr=rr) if id(t) in base_ids]
+        kept_ids = {id(t) for t in kept}
+        dropped = [t for t in base if id(t) not in kept_ids]
+        sk, sd = summarize(kept, rr), summarize(dropped, rr)
+        if not sk.get("n") or not sd.get("n"):
+            continue
+        diff = sk["avg_r"] - sd["avg_r"]
+        se = (sk["se_r"] ** 2 + sd["se_r"] ** 2) ** 0.5
+        print(f"  {name:24s} kept n={sk['n']:4d} avgR={sk['avg_r']:+.3f}   "
+              f"dropped n={sd['n']:4d} avgR={sd['avg_r']:+.3f}   "
+              f"diff={diff:+.3f} ({diff / se:+.1f} SE)   keeps {sk['n'] / len(base):.0%}")
 
 
 def _replay_one(args):
@@ -94,7 +169,7 @@ def main() -> int:
     ap.add_argument("--years", type=float, default=2.0, help="history depth for --source polygon")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--csv", help="write the trades of --variant at 1.5R to this file")
-    ap.add_argument("--variant", default="live: range pos <=-0.5", choices=list(VARIANTS))
+    ap.add_argument("--variant", default="live: pullback + ATR", choices=list(VARIANTS))
     args = ap.parse_args()
 
     tickers = [t.upper() for t in (args.tickers or dashboard_watchlist())]
@@ -146,6 +221,8 @@ def main() -> int:
             if s1.get("n") and s2.get("n"):
                 print(f"  {'':22s}    1st half avgR={s1['avg_r']:+.3f} (n={s1['n']})"
                       f"   2nd half avgR={s2['avg_r']:+.3f} (n={s2['n']})")
+
+    _stability(candidates)
 
     chosen = simulate(candidates, VARIANTS[args.variant], rr=1.5)
     print(f"\n=== '{args.variant}' at 1.5R, by signal / entry hour (ET) ===")

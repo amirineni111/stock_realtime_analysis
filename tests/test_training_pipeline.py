@@ -16,7 +16,7 @@ import pytest
 from stocks.features import FEATURE_NAMES, FEATURE_VERSION
 from stocks.model import MIN_TRAIN_SAMPLES, StockModel
 from stocks.storage import Storage
-from stocks.training import evaluate_and_fit, gate_summary, save_candidate
+from stocks.training import evaluate_and_fit, gate_summary, save_candidate, stored_model_passes
 
 
 @pytest.fixture()
@@ -263,3 +263,42 @@ class TestScannerServing:
         from stocks.scanner import _load_model
         storage.save_model("{not json", {"feature_version": FEATURE_VERSION}, activate=True)
         assert _load_model(storage) is None
+
+
+class TestStoredModelGate:
+    """The history 'Activate' button re-applies the gate to a stored model."""
+
+    def test_a_model_with_no_skill_is_refused(self, storage):
+        mid = storage.save_model("{}", {"auc": 0.504, "best_expectancy_r": -0.02},
+                                 activate=False)
+        ok, why = stored_model_passes(storage, mid)
+        assert not ok
+        assert "AUC 0.5040" in why and "not positive" in why
+
+    def test_a_model_that_cleared_the_gate_is_accepted(self, storage):
+        mid = storage.save_model("{}", {"auc": 0.58, "best_expectancy_r": 0.07},
+                                 activate=False)
+        assert stored_model_passes(storage, mid)[0]
+
+    def test_missing_metrics_fail_closed(self, storage):
+        assert stored_model_passes(storage, 12345) == (
+            False, "no stored walk-forward metrics to judge it by")
+
+    def test_live_gated_record_counts_only_active_trades(self, storage):
+        for ticker, mode, r in (("AAPL", "active", -1.0), ("NVDA", "active", 1.5),
+                                ("MSFT", "shadow", 1.5)):
+            tid = storage.record_tracked_signal(
+                ticker=ticker, signal="BUY_CANDIDATE",
+                direction=1, entry=100.0, stop=98.0, target=103.0, stop_dollars=2.0,
+                target_dollars=3.0, atr14=1.0, entry_ts=f"2026-11-1{int(r > 0)}T15:00:00+00:00",
+                model_mode=mode,
+            )
+            with storage._connect() as conn:
+                conn.execute(
+                    "INSERT INTO stock_trade_outcomes (watchlist_id,tracking_id,ticker,signal,"
+                    "r_multiple,outcome) VALUES (0,?,?,?,?,?)",
+                    (tid, "X", "BUY_CANDIDATE", r, "WIN" if r > 0 else "LOSS"),
+                )
+        rec = storage.live_gated_record()
+        assert rec["n"] == 2 and rec["wins"] == 1
+        assert rec["avg_r"] == pytest.approx(0.25)

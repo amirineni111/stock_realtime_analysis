@@ -17,7 +17,8 @@ from stocks.models import ScanRequest
 from stocks.tickers import parse_watchlist
 from stocks.scanner import run_scan
 from stocks.storage import Storage
-from stocks.training import evaluate_and_fit, gate_summary, save_candidate
+from stocks.timeutil import parse_ts
+from stocks.training import evaluate_and_fit, gate_summary, save_candidate, stored_model_passes
 from stocks.tradingview import DISPLAY_REGEX, tradingview_url
 
 st.set_page_config(
@@ -1335,6 +1336,21 @@ def _page_scanner(
                     f"Active model's out-of-sample AUC is {active['auc']:.4f} — "
                     "close to the 0.50 no-skill line. Treat its vetoes as weak evidence."
                 )
+            # Live tripwire: how the gated trades are actually doing since this
+            # model was saved (it cannot have been active before that).
+            live = storage.live_gated_record(since=active["created_at"])
+            if live["n"]:
+                st.caption(
+                    f"Live since saved: {live['n']} closed gated trades, "
+                    f"{live['wins'] / live['n']:.0%} wins, {live['avg_r']:+.2f}R/trade "
+                    "(breakeven 40% at 1.5R)."
+                )
+            if live["n"] >= 20 and live["avg_r"] is not None and live["avg_r"] < -0.2:
+                st.error(
+                    f"The gated trades are losing {live['avg_r']:+.2f}R/trade over {live['n']} "
+                    "trades — well below the rules-only baseline. Consider **Disable model** "
+                    "below (or **Shadow** to keep logging its probabilities)."
+                )
         elif shadow:
             st.info(
                 f"Model #{shadow['id']} is shadowing — it scores every directional setup "
@@ -1543,7 +1559,17 @@ sample size.
             h1, h2, h3 = st.columns([3, 1, 1])
             options = [m["id"] for m in models]
             pick = h1.selectbox("Select a model", options, format_func=_label)
-            if h2.button("Activate", key="rollback_activate"):
+            # Same quality gate as the candidate-promote path: this button used to
+            # skip it, which is how a no-skill model ended up vetoing live signals.
+            pick_ok, pick_why = stored_model_passes(storage, int(pick))
+            force_pick = False
+            if not pick_ok:
+                st.warning(f"Model #{pick} fails the quality gate ({pick_why}). Activating "
+                           "it lets a model with no demonstrated edge veto real setups.")
+                force_pick = st.checkbox("I understand, activate it anyway",
+                                         key="rollback_force")
+            if h2.button("Activate", key="rollback_activate",
+                         disabled=not pick_ok and not force_pick):
                 if storage.activate_model(int(pick)):
                     st.success(f"Model #{pick} is now active and gating.")
                     st.rerun()
@@ -1696,6 +1722,15 @@ def main() -> None:
     # handle and current equity through session state.
     st.session_state.paper_storage = storage
     st.session_state.paper_equity = storage.paper_account()["equity"]
+
+    streak = storage.push_failure_streak()
+    if streak:
+        since = parse_ts(streak["since"])
+        since_txt = f"{since.astimezone(US_EASTERN):%b %d %H:%M} ET" if since else streak["since"]
+        st.sidebar.error(
+            f"Push alerts failing: the last {streak['count']} alert(s) since "
+            f"{since_txt} were not delivered. Latest error: {streak['error']}"
+        )
 
     page = st.sidebar.radio(
         "Page",

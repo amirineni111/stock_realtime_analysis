@@ -374,6 +374,21 @@ _MAX_EXTENSION_ATR = 2.0
 # README. None disables the gate.
 _MAX_ENTRY_RANGE_POS: Optional[float] = -0.5
 
+# Quiet-name gate: no actionable signal when the 5m ATR14 is below this % of price
+# (the features' ``atr_pct``). In a name that barely moves, a 1.5R target sits out
+# past what one session usually travels, so trades drift to the close and bleed cost.
+#
+# Evidence (Nov 2026). Live, after the pullback gate (Sep 28 – Nov 25, ~420 trades):
+# the bottom quartile (atr_pct < 0.27) ran −0.19R vs about −0.03R for the rest.
+# Two-year replay (Polygon, Jan 2025 – Nov 2026, 5,080 pullback-gated trades): the
+# dropped quarter averaged −0.065R vs +0.004R kept (+2.2 SE); kept trades beat the
+# pullback-only rules in 6 of 8 quarters, and in the 22 months before the live
+# buckets that suggested it. The best of five ideas tested that day; the other four
+# (RSI depth, hourly agreement, skip noon, relative strength) were noise. Like the
+# pullback gate, it trims losses on ~24% fewer trades; kept trades are still
+# about breakeven, not a proven edge. None disables the gate.
+_MIN_ATR_PCT: Optional[float] = 0.27
+
 
 # Market-regime gate (opt-in via STOCKS_MARKET_REGIME_GATE): no new trades while
 # SPY's last completed daily close is below its 50-day average. Two-year replay
@@ -526,6 +541,7 @@ def score_ticker(
     model_prob: Optional[float] = None,
     strength_bonus: float = 0.0,
     max_entry_range_pos: Optional[float] = _MAX_ENTRY_RANGE_POS,
+    min_atr_pct: Optional[float] = _MIN_ATR_PCT,
     market_trend: Optional[str] = None,
     stand_aside_in_downtrend: bool = False,
 ) -> dict:
@@ -714,6 +730,20 @@ def score_ticker(
         reason = (
             f"{dominant} setup ({total:.0f}pts) — wait for a pullback into the {quarter} "
             f"quarter of the day's range (now {where}, need ≤{max_entry_range_pos:+.2f})"
+        )
+
+    # Quiet-name gate (see _MIN_ATR_PCT). Unknown volatility fails closed.
+    atr_pct = (atr14 / close * 100.0) if atr14 and close else None
+    if (
+        min_atr_pct is not None
+        and trade_signal in ("STRONG_BUY", "BUY_CANDIDATE", "STRONG_SHORT", "SHORT_CANDIDATE")
+        and (atr_pct is None or atr_pct < min_atr_pct)
+    ):
+        where = "unknown" if atr_pct is None else f"{atr_pct:.2f}%"
+        trade_signal = "WATCH_ONLY"
+        reason = (
+            f"{dominant} setup ({total:.0f}pts) — too quiet: 5m ATR {where} of price, "
+            f"need ≥{min_atr_pct:.2f}%"
         )
 
     # Market-regime gate (optional, see _MARKET_TREND_SMA).

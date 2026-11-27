@@ -233,6 +233,50 @@ def test_pullback_gate_fails_closed_without_a_day_range():
     assert "unknown" in result["signal_reason"]
 
 
+# ── Quiet-name (ATR %) gate ─────────────────────────────────────────────────
+
+def _quiet_long_kwargs(atr14: float) -> dict:
+    """The bottom-quarter STRONG_BUY that passes the pullback gate, at a given ATR."""
+    kwargs = _strong_long_kwargs(close=103.0, ema20=100.0, day_high=112.0)
+    kwargs["indicators"]["day_low"] = 102.0
+    kwargs["indicators"]["atr14"] = atr14
+    # EMA20 half an ATR under the close, so the extension gate stays out of it.
+    kwargs["indicators"]["ema20"] = 103.0 - atr14 * 0.5
+    kwargs["indicators"]["ema9"] = 103.0
+    # Mega-cap liquidity: unknown volume is costed at the thin tier, which would
+    # veto a 0.5%-floor stop on cost before the ATR gate is ever reached.
+    kwargs["avg_dollar_volume"] = 1e9
+    return kwargs
+
+
+def test_atr_gate_blocks_a_setup_in_a_quiet_name():
+    # 5m ATR 0.20 on a $103 name = 0.19% of price, under the 0.27% floor.
+    result = score_ticker(**_quiet_long_kwargs(0.20))
+    assert result["trade_signal"] == "WATCH_ONLY"
+    assert "too quiet" in result["signal_reason"]
+    assert result["suggested_entry"] is None
+
+
+def test_atr_gate_keeps_a_setup_that_moves_enough():
+    # 5m ATR 0.30 on $103 = 0.29% — just over the floor.
+    result = score_ticker(**_quiet_long_kwargs(0.30))
+    assert result["trade_signal"] in ("STRONG_BUY", "BUY_CANDIDATE")
+
+
+def test_atr_gate_can_be_disabled():
+    result = score_ticker(**_quiet_long_kwargs(0.20), min_atr_pct=None)
+    assert result["trade_signal"] in ("STRONG_BUY", "BUY_CANDIDATE")
+
+
+def test_backtest_atr_gate_matches_the_live_threshold():
+    from types import SimpleNamespace
+    from stocks.backtest import atr_gate
+    keep = atr_gate()
+    assert keep(SimpleNamespace(features={"atr_pct": 0.30}))
+    assert not keep(SimpleNamespace(features={"atr_pct": 0.20}))
+    assert not keep(SimpleNamespace(features=None))       # fails closed, as live
+
+
 # ── Optional market-regime gate ─────────────────────────────────────────────
 
 def test_market_trend_compares_last_close_with_its_50_day_average():

@@ -35,7 +35,9 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .market_hours import US_EASTERN
 from .scanner import OPEN_CHOP_MINUTES, analyze_ticker, spy_day_change
-from .signals import _MAX_ENTRY_RANGE_POS, MIN_TARGET_PCT, breakeven_win_rate, market_trend
+from .signals import (
+    _MAX_ENTRY_RANGE_POS, _MIN_ATR_PCT, MIN_TARGET_PCT, breakeven_win_rate, market_trend,
+)
 from .timeutil import parse_ts
 
 ACTIONABLE = ("STRONG_BUY", "BUY_CANDIDATE", "STRONG_SHORT", "SHORT_CANDIDATE")
@@ -140,8 +142,8 @@ def generate_candidates(
     """
     Replay one ticker bar by bar and return every actionable signal, resolved.
 
-    The rule set replayed is the *ungated* one (``max_entry_range_pos=None``)
-    so variants can be applied afterwards; see ``simulate``.
+    The rule set replayed is the *ungated* one (``max_entry_range_pos=None``,
+    ``min_atr_pct=None``) so variants can be applied afterwards; see ``simulate``.
     """
     m5 = [b for b in m5 if _is_regular_bar(parse_ts(b["timestamp"]))]
     if not m5:
@@ -189,7 +191,8 @@ def generate_candidates(
 
         result = analyze_ticker(
             ticker, bars, h1_vis, d1_vis, spy_change, min_avg_dollar_volume,
-            now=now, signal_params={"max_entry_range_pos": None, "market_trend": trend},
+            now=now, signal_params={"max_entry_range_pos": None, "min_atr_pct": None,
+                                    "market_trend": trend},
         )
         sc = result["scoring"]
         if sc.get("trade_signal") not in ACTIONABLE or not sc.get("stop_dollars"):
@@ -229,6 +232,13 @@ Filter = Callable[[Candidate], bool]
 def regime_gate(keep: Filter) -> Filter:
     """``keep`` plus the optional market-regime gate (no trades while SPY < 50d avg)."""
     return lambda c: c.market_trend != "DOWN" and keep(c)
+
+
+def atr_gate(limit: Optional[float] = _MIN_ATR_PCT) -> Filter:
+    """The live quiet-name gate as a candidate filter (same rule as score_ticker)."""
+    if limit is None:
+        return lambda c: True
+    return lambda c: (c.features or {}).get("atr_pct") is not None and c.features["atr_pct"] >= limit
 
 
 def pullback_gate(limit: Optional[float] = _MAX_ENTRY_RANGE_POS) -> Filter:

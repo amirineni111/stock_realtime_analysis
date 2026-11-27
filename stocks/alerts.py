@@ -14,12 +14,14 @@ the receiving service expects:
 - Discord / Slack incoming webhooks: their JSON message shapes;
 - anything else: a generic JSON POST with the signal fields.
 
-Standard library only, a short timeout, and failures are returned rather than
-raised — a flaky push endpoint must never break a scan.
+Standard library (plus certifi's CA bundle), a short timeout, and failures are
+returned rather than raised — a flaky push endpoint must never break a scan.
 """
 from __future__ import annotations
 
 import json
+import socket
+import ssl
 import urllib.request
 from datetime import datetime
 from typing import List, Optional, Sequence, Tuple
@@ -31,6 +33,25 @@ from .models import ArmedSignal
 from .timeutil import parse_ts
 
 _TIMEOUT_SECONDS = 5.0
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """
+    TLS verification against certifi's CA bundle rather than the Windows store.
+
+    Python 3.9 / OpenSSL 1.1.1 building a chain from the Windows root store picks a
+    path through an expired cross-sign for Let's Encrypt's newer intermediates
+    (ntfy.sh moved to one in Oct 2026): every push failed "certificate has expired"
+    for a month while a browser on the same machine was fine.
+    """
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+_SSL_CONTEXT = _ssl_context()
 # A burst beyond this is folded into one summary message rather than spamming.
 _MAX_MESSAGES_PER_SCAN = 8
 
@@ -81,14 +102,30 @@ def _request(url: str, title: str, body: str, sig: Optional[ArmedSignal]) -> url
     return urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
 
 
-def send(url: str, title: str, body: str, sig: Optional[ArmedSignal] = None) -> Optional[str]:
-    """POST one alert. Returns None on success, else a short error string."""
-    try:
-        with urllib.request.urlopen(_request(url, title, body, sig), timeout=_TIMEOUT_SECONDS) as resp:
-            if resp.status >= 300:
-                return f"HTTP {resp.status}"
-    except (URLError, OSError, ValueError) as exc:
-        return str(getattr(exc, "reason", exc))
+def _is_timeout(exc: BaseException) -> bool:
+    reason = getattr(exc, "reason", exc)
+    return isinstance(reason, (socket.timeout, TimeoutError)) or "timed out" in str(reason)
+
+
+def send(url: str, title: str, body: str, sig: Optional[ArmedSignal] = None,
+         retries: int = 1) -> Optional[str]:
+    """
+    POST one alert. Returns None on success, else a short error string.
+
+    A timeout (e.g. a slow TLS handshake) is retried ``retries`` times; HTTP and
+    certificate errors are not — they won't fix themselves seconds later.
+    """
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(_request(url, title, body, sig),
+                                        timeout=_TIMEOUT_SECONDS, context=_SSL_CONTEXT) as resp:
+                if resp.status >= 300:
+                    return f"HTTP {resp.status}"
+            return None
+        except (URLError, OSError, ValueError) as exc:
+            if attempt < retries and _is_timeout(exc):
+                continue
+            return str(getattr(exc, "reason", exc))
     return None
 
 

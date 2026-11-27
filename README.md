@@ -40,6 +40,9 @@ Or on Windows just run `start_stock_dashboard.bat` and open http://localhost:850
 1. Pick a push target and put it in `.env` (see `.env.example`). The simplest is
    [ntfy](https://ntfy.sh): install the phone app, subscribe to a long, unguessable
    topic name, and set `STOCKS_ALERT_WEBHOOK_URL=https://ntfy.sh/<that-topic>`.
+   Pushes verify TLS against certifi's CA bundle. With the Windows store, this
+   venv's Python 3.9 rejected ntfy.sh's Let's Encrypt chain as expired. A
+   failing push shows as a red notice in the sidebar until one succeeds.
    Discord and Slack incoming-webhook URLs also work.
 2. Check delivery: `python scripts/run_alerts.py --test-push`
 3. During market hours run `python scripts/run_alerts.py`. It wakes 75 s after
@@ -147,6 +150,36 @@ In September 2026 the system was reviewed against its own records:
   about 6× fewer trades.
 - Any future rule change should be judged on the 2-year `--source polygon`
   backtest, quarter by quarter, never on a 60-day window alone.
+
+### November 2026 review: the model gate, and the quiet-name gate
+
+- **Rules only, after the pullback gate (live, Sep 28 – Nov 15):** about
+  breakeven, +0.02R/trade over 354 trades.
+- **Model #8 went live with out-of-sample AUC 0.504, so it had no skill.** It
+  had failed the quality gate, but it was activated from the Model-history
+  button, which did not check the gate. Its gated trades went 20% wins /
+  −0.54R over 69 trades. In shadow, trades it would have *passed* had made −0.11R
+  and trades it would have *rejected* +0.10R. The history button now applies the
+  same gate as the other promote paths. The Model tab also shows the active
+  model's live record and warns when it falls below −0.2R/trade.
+- **Five filters suggested by the live data** were tested on the 2-year replay
+  (Jan 2025 – Nov 2026, 5,080 pullback-gated trades). The stability section of
+  `scripts/backtest.py` prints a per-quarter breakdown, a split at 2026-09-28,
+  and kept-vs-dropped standard errors for each filter:
+
+  | on top of the pullback gate, 1.5R | kept vs dropped avg R | keeps | verdict |
+  |---|---|---|---|
+  | RSI ≤ 38 in the trade direction | −0.021 (−0.7 SE) | 29% | noise |
+  | hourly trend agrees | −0.034 (−1.2 SE) | 52% | noise |
+  | skip 12:00 ET entries | +0.020 (+0.4 SE) | 88% | noise |
+  | relative strength ≤ 1.6 | +0.010 (+0.3 SE) | 82% | noise |
+  | **5m ATR ≥ 0.27% of price** | **+0.069 (+2.2 SE)** | 76% | **adopted** |
+
+  The ATR gate (`_MIN_ATR_PCT` in `stocks/signals.py`) beat the pullback-only rules
+  in 6 of 8 quarters, including the 22 months before the live data that suggested
+  it. Kept trades average +0.004R, so like the pullback gate it trims losses and
+  is not a proven edge. It mutes about half the signals in very liquid mega-caps
+  (AAPL, MSFT, NVDA), whose 5m bars move least.
 
 ## Ranking (long/short) research
 

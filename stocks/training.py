@@ -10,7 +10,7 @@ trust in the gate.
 from __future__ import annotations
 
 import statistics
-from typing import Optional
+from typing import Optional, Tuple
 
 import numpy as np
 
@@ -133,6 +133,30 @@ def save_candidate(storage: Storage, report: dict, notes: str = "") -> Optional[
     return storage.save_model(
         report["model"].to_json(), report["metrics"], activate=False, notes=notes,
     )
+
+
+def stored_model_passes(storage: Storage, model_id: int, min_auc: float = 0.53) -> Tuple[bool, str]:
+    """
+    Re-apply the quality gate to an already-stored model: (passes, reason).
+
+    The candidate-promote button and ``train_model.py --activate`` both enforce the
+    gate, but promoting from the history list did not — that is how model #8
+    (AUC 0.504) ended up vetoing live signals.
+    """
+    m = storage.load_model_metrics(model_id)
+    if not m:
+        return False, "no stored walk-forward metrics to judge it by"
+    auc, exp = m.get("auc"), m.get("best_expectancy_r")
+    reasons = []
+    if auc is None or auc < min_auc:
+        reasons.append(f"AUC {auc:.4f} below the {min_auc} minimum" if auc is not None
+                       else "AUC was never computed")
+    if exp is None or exp <= 0:
+        reasons.append(f"best gated expectancy {exp:+.4f}R is not positive" if exp is not None
+                       else "no gated expectancy recorded")
+    if reasons:
+        return False, "; ".join(reasons)
+    return True, f"AUC {auc:.4f}, best gated expectancy {exp:+.4f}R"
 
 
 def gate_summary(report: dict) -> str:

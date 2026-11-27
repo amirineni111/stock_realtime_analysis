@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import socket
+import ssl
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,6 +55,62 @@ def test_notify_is_a_no_op_without_a_url():
 
 def test_unreachable_endpoint_reports_instead_of_raising():
     assert send("http://127.0.0.1:9/nothing-listens-here", "T", "B") is not None
+
+
+class _Resp:
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_send_verifies_tls_against_the_certifi_bundle(monkeypatch):
+    """The Windows store rejected ntfy.sh's Let's Encrypt chain as expired."""
+    import certifi
+    import stocks.alerts as alerts
+
+    seen = {}
+
+    def fake_urlopen(req, timeout, context):
+        seen["context"] = context
+        return _Resp()
+
+    monkeypatch.setattr(alerts.urllib.request, "urlopen", fake_urlopen)
+    assert send("https://ntfy.sh/topic", "T", "B") is None
+    ctx = seen["context"]
+    assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+    bundle = ssl.create_default_context(cafile=certifi.where())
+    assert len(ctx.get_ca_certs()) == len(bundle.get_ca_certs())
+
+
+def test_send_retries_a_timeout_once_but_not_other_errors(monkeypatch):
+    import stocks.alerts as alerts
+    from urllib.error import URLError
+
+    calls = []
+
+    def flaky(req, timeout, context):
+        calls.append(1)
+        if len(calls) == 1:
+            raise URLError(socket.timeout("The handshake operation timed out"))
+        return _Resp()
+
+    monkeypatch.setattr(alerts.urllib.request, "urlopen", flaky)
+    assert send("https://ntfy.sh/topic", "T", "B") is None
+    assert len(calls) == 2
+
+    calls.clear()
+
+    def cert_fail(req, timeout, context):
+        calls.append(1)
+        raise URLError(ssl.SSLCertVerificationError("certificate has expired"))
+
+    monkeypatch.setattr(alerts.urllib.request, "urlopen", cert_fail)
+    assert "expired" in send("https://ntfy.sh/topic", "T", "B")
+    assert len(calls) == 1
 
 
 def test_next_wake_lands_just_after_the_next_bar_close():
@@ -116,3 +174,22 @@ def test_deliver_sweeps_up_a_signal_armed_but_never_alerted(tmp_path):
     # Already alerted: neither a sweep nor a racing process pushes it again.
     assert deliver([], "http://127.0.0.1:9/ntfy-down", storage, "runner") == []
     assert len(storage.load_alerts()) == 1
+
+
+def test_push_failure_streak_clears_once_a_push_succeeds(tmp_path, monkeypatch):
+    import stocks.alerts as alerts
+    from stocks.alerts import deliver
+    from stocks.storage import Storage
+
+    storage = Storage(tmp_path / "t.sqlite3")
+    assert storage.push_failure_streak() is None
+    deliver([SIG], "http://127.0.0.1:9/ntfy-down", storage, "runner")
+    second = SIG.model_copy(update={"tracking_id": 2, "ticker": "TSLA"})
+    deliver([second], "http://127.0.0.1:9/ntfy-down", storage, "runner")
+    streak = storage.push_failure_streak()
+    assert streak["count"] == 2 and streak["error"]
+
+    monkeypatch.setattr(alerts.urllib.request, "urlopen", lambda req, timeout, context: _Resp())
+    third = SIG.model_copy(update={"tracking_id": 3, "ticker": "AMD"})
+    assert deliver([third], "https://ntfy.sh/topic", storage, "runner") == []
+    assert storage.push_failure_streak() is None

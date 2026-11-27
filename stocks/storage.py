@@ -1050,6 +1050,30 @@ class Storage:
         with self._connect() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
+    def push_failure_streak(self) -> Optional[dict]:
+        """
+        The run of consecutive failed pushes ending at the latest pushed alert, or
+        None when the latest push succeeded (or nothing was ever pushed).
+
+        Returns {"count", "since", "error"} — a delivery failure that only shows as
+        a one-rerun warning went unnoticed for a month, so the dashboard keeps this
+        on screen until a push succeeds again.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT created_at, delivered, delivery_error FROM stock_alerts "
+                "WHERE channel IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 500"
+            ).fetchall()
+        failed = []
+        for r in rows:
+            if r["delivered"]:
+                break
+            failed.append(r)
+        if not failed:
+            return None
+        return {"count": len(failed), "since": failed[-1]["created_at"],
+                "error": failed[0]["delivery_error"]}
+
     # ── Model store / training data ─────────────────────────────────────────
 
     def load_training_rows(self, feature_version: Optional[int] = None) -> list:
@@ -1133,6 +1157,42 @@ class Storage:
                 "UPDATE stock_models SET is_active=1, is_shadow=0 WHERE id=?", (model_id,)
             )
         return True
+
+    def load_model_metrics(self, model_id: int) -> Optional[dict]:
+        """The walk-forward metrics stored with a model, or None if absent/unreadable."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT metrics_json FROM stock_models WHERE id=?", (model_id,)
+            ).fetchone()
+        if not row or not row["metrics_json"]:
+            return None
+        try:
+            return json.loads(row["metrics_json"])
+        except (TypeError, ValueError):
+            return None
+
+    def live_gated_record(self, since: Optional[str] = None) -> dict:
+        """
+        Closed trades taken while a model was gating (``model_mode='active'``),
+        optionally only those armed at/after ``since``: {"n", "wins", "avg_r"}.
+
+        An active model's walk-forward numbers say how it should do; this says how it
+        is doing. Model #8 went live with AUC 0.504 and ran 20% wins / −0.54R for a
+        week before anyone looked.
+        """
+        sql = (
+            "SELECT COUNT(*) AS n, SUM(o.r_multiple > 0) AS wins, AVG(o.r_multiple) AS avg_r "
+            "FROM stock_signal_tracking t "
+            "JOIN stock_trade_outcomes o ON o.tracking_id = t.id "
+            "WHERE t.model_mode = 'active' AND o.r_multiple IS NOT NULL"
+        )
+        params: list = []
+        if since:
+            sql += " AND t.created_at >= ?"
+            params.append(since)
+        with self._connect() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return {"n": row["n"] or 0, "wins": row["wins"] or 0, "avg_r": row["avg_r"]}
 
     def deactivate_all_models(self) -> None:
         """Fall back to rules-only scanning without deleting any model."""
