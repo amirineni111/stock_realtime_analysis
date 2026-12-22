@@ -508,7 +508,7 @@ def _render_paper_tab(storage: Storage) -> None:
             st.rerun()
 
 
-def _render_trade_actions(storage: Storage, sel) -> None:
+def _render_trade_actions(storage: Storage, sel, key_prefix: str = "act") -> None:
     """Buy/Sell when flat, Add/Close when a position is open. Sits under the
     selected row's trade levels in the Results grid."""
     ticker = str(sel.get("ticker") or "")
@@ -519,10 +519,10 @@ def _render_trade_actions(storage: Storage, sel) -> None:
 
     if not position:
         b1, b2, _ = st.columns([1, 1, 4])
-        if b1.button("🟢 Buy", key="act_buy", use_container_width=True):
+        if b1.button("🟢 Buy", key=f"{key_prefix}_buy", use_container_width=True):
             _dialog_open()
             _dialog_order_ticket(sel.to_dict(), 1)
-        if b2.button("🔴 Sell / Short", key="act_sell", use_container_width=True):
+        if b2.button("🔴 Sell / Short", key=f"{key_prefix}_sell", use_container_width=True):
             _dialog_open()
             _dialog_order_ticket(sel.to_dict(), -1)
         return
@@ -536,10 +536,10 @@ def _render_trade_actions(storage: Storage, sel) -> None:
     open_pnl = unrealized_pnl(direction, avg, float(mark), qty)
 
     b1, b2, b3 = st.columns([1, 1, 4])
-    if b1.button("➕ Add", key="act_add", use_container_width=True):
+    if b1.button("➕ Add", key=f"{key_prefix}_add", use_container_width=True):
         _dialog_open()
         _dialog_add_to_position(position, mark)
-    if b2.button("✖ Close", key="act_close", use_container_width=True):
+    if b2.button("✖ Close", key=f"{key_prefix}_close", use_container_width=True):
         _dialog_open()
         _dialog_close_position(position, mark)
     b3.markdown(
@@ -794,6 +794,610 @@ def _render_sidebar() -> tuple:
     return selected_tickers, min_dollar_volume_m * 1_000_000, signal_mode, auto_refresh, refresh_secs, allow_offhours, phase
 
 
+# ── Results grid (shared by Results + Today Picks) ───────────────────────────
+
+def _insert_new_columns(order: list, new_cols: list, default_order: list) -> list:
+    """Place each new column right after the nearest column that precedes it in
+    ``default_order`` and is already visible; at the front if none is."""
+    out = list(order)
+    for col in new_cols:
+        idx = default_order.index(col)
+        anchor = next((c for c in reversed(default_order[:idx]) if c in out), None)
+        out.insert(out.index(anchor) + 1 if anchor else 0, col)
+    return out
+
+
+def _render_results_view(
+    storage: Storage,
+    df: pd.DataFrame,
+    signal_mode: str,
+    last_run,
+    *,
+    prefix: str = "results",
+    lead_cols: tuple = (),
+    column_config: dict = None,
+    extra_formats: dict = None,
+    csv_name: str = "stock_scan.csv",
+) -> None:
+    """The Results grid: RS chart, metrics, filters, arrangeable columns, row
+    selection with trade levels + paper-trade actions, column guide, CSV export.
+
+    Shared by the Results tab (watchlist scan) and the Today Picks tab (scan of the
+    SQL Server picks). ``prefix`` namespaces every widget key and the saved column
+    order so the two copies stay independent; ``lead_cols`` are extra columns shown
+    first (e.g. the ML pick columns)."""
+
+    # Relative Strength vs SPY
+    if "rs_vs_spy" in df.columns and df["rs_vs_spy"].notna().any():
+        with st.expander("Relative Strength vs SPY (day change % minus SPY's)", expanded=True):
+            rs_df = (
+                df[["ticker", "rs_vs_spy"]]
+                .dropna()
+                .rename(columns={"rs_vs_spy": "RS vs SPY (%)"})
+                .sort_values("RS vs SPY (%)", ascending=False)
+            )
+            st.bar_chart(rs_df.set_index("ticker"), height=220)
+            spy_chg = df["spy_change_pct"].dropna()
+            if len(spy_chg):
+                st.caption(f"SPY day change: {spy_chg.iloc[0]:+.2f}%. Positive RS = outperforming the market today.")
+
+    # Metrics row
+    m1, m2, m3, m4 = st.columns(4)
+    last_ts = last_run.get("finished_at", "—") if last_run else "—"
+    m1.metric("Tickers Scanned", len(df))
+    m2.metric("Actionable", len(df[df["trade_signal"].isin(["STRONG_BUY", "BUY_CANDIDATE", "STRONG_SHORT", "SHORT_CANDIDATE"])]))
+    m3.metric("Avg Score", f"{df['total_score'].mean():.1f}")
+    m4.metric("Last Scan (UTC)", last_ts)
+
+    # Data staleness caption
+    if "as_of" in df.columns and df["as_of"].notna().any():
+        try:
+            newest = pd.to_datetime(df["as_of"], utc=True, format="ISO8601").max()
+            age_min = (datetime.now(timezone.utc) - newest.to_pydatetime()).total_seconds() / 60
+            st.caption(f"Last completed 5m bar: {newest.strftime('%Y-%m-%d %H:%M UTC')} ({age_min:.0f} min ago)")
+        except Exception:
+            pass
+
+    # Filters
+    fc1, fc2, fc3 = st.columns(3)
+    all_tickers = sorted(df["ticker"].unique().tolist())
+    all_signals = sorted(df["trade_signal"].unique().tolist())
+    ticker_filter = fc1.multiselect("Filter tickers", all_tickers, default=[],
+                                    key=f"{prefix}_ticker_filter")
+    signal_filter = fc2.multiselect("Filter signals", all_signals, default=[],
+                                    key=f"{prefix}_signal_filter")
+    mtf_filter = fc3.selectbox("MTF Confluence", ["All", "Full Confluence Only", "Partial+"],
+                               key=f"{prefix}_mtf_filter")
+
+    filtered = df.copy()
+    if ticker_filter:
+        filtered = filtered[filtered["ticker"].isin(ticker_filter)]
+    if signal_filter:
+        filtered = filtered[filtered["trade_signal"].isin(signal_filter)]
+    if mtf_filter == "Full Confluence Only" and "mtf_confluence" in filtered.columns:
+        filtered = filtered[filtered["mtf_confluence"] == "FULL"]
+    elif mtf_filter == "Partial+" and "mtf_confluence" in filtered.columns:
+        filtered = filtered[filtered["mtf_confluence"].isin(["FULL", "PARTIAL"])]
+
+    # Apply signal mode filter
+    if signal_mode == "Momentum":
+        filtered = filtered[filtered["momentum_score"] >= filtered["reversion_score"]]
+    elif signal_mode == "Mean Reversion":
+        filtered = filtered[filtered["reversion_score"] >= filtered["momentum_score"]]
+    elif signal_mode == "Day Breakout":
+        filtered = filtered[filtered["breakout_score"] > 0]
+
+    display_cols = list(lead_cols) + [
+        "ticker", "trade_signal", "total_score", "regime",
+        "model_prob", "required_prob",
+        "momentum_score", "reversion_score", "breakout_score",
+        "mtf_score", "mtf_confluence",
+        "last", "day_change_pct", "rs_vs_spy", "rs_assessment",
+        "suggested_entry", "suggested_stop", "suggested_target",
+        "stop_dollars", "target_dollars", "stop_pct", "rr_ratio",
+        "cost_pct", "cost_ratio",
+        "hourly_direction", "daily_direction",
+        "sr_score", "at_key_level", "blocked_ahead",
+        "nearest_support", "nearest_resistance",
+        "avg_dollar_volume", "rel_volume",
+        "rsi14", "adx14", "macd_histogram", "ema9", "ema20",
+        "atr14", "extension_atr", "bb_width_pct",
+        "day_high", "day_low", "or_high", "or_low",
+        "market_phase", "signal_reason", "as_of",
+    ]
+    display_cols = list(dict.fromkeys(display_cols))  # lead_cols may repeat "ticker"
+    available_cols = [c for c in display_cols if c in filtered.columns]
+
+    # User-defined column order, persisted across sessions
+    prefs = _load_prefs()
+    saved_order = prefs.get(f"{prefix}_column_order") or available_cols
+    saved_order = [c for c in saved_order if c in available_cols] or available_cols
+
+    # Columns added to the app after the layout was saved would otherwise stay
+    # hidden forever (indistinguishable from ones the user removed). Track which
+    # columns have been offered; genuinely new ones are slotted in beside their
+    # neighbour in the default order, while user-removed columns stay hidden.
+    known = prefs.get(f"{prefix}_columns_known")
+    if known is not None:
+        new_cols = [c for c in available_cols if c not in known and c not in saved_order]
+        if new_cols:
+            saved_order = _insert_new_columns(saved_order, new_cols, available_cols)
+            # An open session's widget state would otherwise override the default.
+            if f"{prefix}_col_order" in st.session_state:
+                st.session_state[f"{prefix}_col_order"] = saved_order
+            _save_prefs({f"{prefix}_column_order": saved_order})
+    if known is None or any(c not in known for c in available_cols):
+        _save_prefs({f"{prefix}_columns_known": sorted(set(known or []) | set(available_cols))})
+
+    def _reset_column_order():
+        st.session_state[f"{prefix}_col_order"] = available_cols
+
+    with st.expander("⚙️ Arrange Columns"):
+        st.caption(
+            "Columns display in the order you select them — remove one to hide it, "
+            "re-add it to move it to the end. Your arrangement is saved between sessions."
+        )
+        ordered_cols = st.multiselect(
+            "Visible columns (selection order = display order)",
+            options=available_cols,
+            default=saved_order,
+            key=f"{prefix}_col_order",
+        )
+        st.button("Reset to default order", on_click=_reset_column_order,
+                  key=f"{prefix}_col_reset")
+
+    if not ordered_cols:
+        ordered_cols = available_cols
+    if ordered_cols != saved_order:
+        _save_prefs({f"{prefix}_column_order": ordered_cols})
+
+    data = filtered.reset_index(drop=True)
+    display = data[ordered_cols].copy()
+    if "trade_signal" in display.columns:
+        display["trade_signal"] = display["trade_signal"].apply(_signal_badge)
+
+    def _fmt2(x):
+        try:
+            return f"{x:.2f}" if x is not None and x == x else ""
+        except (TypeError, ValueError):
+            return ""
+
+    def _fmt_mm(x):
+        try:
+            return f"${x/1e6:,.0f}M" if x is not None and x == x else ""
+        except (TypeError, ValueError):
+            return ""
+
+    fmt_map = {c: _fmt2 for c in [
+        "last", "close", "ema9", "ema20",
+        "nearest_support", "nearest_resistance",
+        "suggested_entry", "suggested_stop", "suggested_target",
+        "stop_dollars", "target_dollars",
+        "day_high", "day_low", "or_high", "or_low", "atr14",
+    ] if c in display.columns}
+    if "avg_dollar_volume" in display.columns:
+        fmt_map["avg_dollar_volume"] = _fmt_mm
+    for col, fmt in (extra_formats or {}).items():
+        if col in display.columns:
+            fmt_map[col] = fmt
+
+    # Selection made on the previous rerun — used to paint the full row
+    selected_set: set = set()
+    grid_state = st.session_state.get(f"{prefix}_grid")
+    if grid_state:
+        selected_set = {
+            r for r in grid_state.get("selection", {}).get("rows", [])
+            if r < len(display)
+        }
+
+    # Key-level flags come from the full data so the highlight survives
+    # even when the at_key_level column itself is hidden by the user.
+    key_flags = data["at_key_level"] if "at_key_level" in data.columns else None
+
+    def _style_row(row):
+        if row.name in selected_set:
+            return ["background-color: #cce0ff; color: #000000; font-weight: 600"] * len(row)
+        flag = key_flags.iloc[row.name] if key_flags is not None else None
+        if pd.notna(flag) and flag:
+            return ["background-color: #fff3b0; color: #000000"] * len(row)
+        return [""] * len(row)
+
+    # Link a copy: `display` itself feeds the CSV export, which keeps plain tickers.
+    grid = (display.assign(ticker=_tv_links(display["ticker"]))
+            if "ticker" in display.columns else display)
+    styled = grid.style.format(fmt_map, na_rep="").apply(_style_row, axis=1)
+
+    event = st.dataframe(
+        styled,
+        use_container_width=True,
+        hide_index=True,
+        column_config={"ticker": _tv_link_column(), **(column_config or {})},
+        on_select="rerun",
+        selection_mode="single-row",
+        key=f"{prefix}_grid",
+    )
+
+    sel_rows = [r for r in (event.selection.rows if event else []) if r < len(data)]
+    if sel_rows:
+        sel = data.iloc[sel_rows[0]]
+
+        def _num(v):
+            try:
+                return f"{float(v):.2f}"
+            except (TypeError, ValueError):
+                return "—"
+
+        st.markdown(f"**Selected:** {_signal_badge(sel.get('trade_signal', ''))} — **{sel.get('ticker', '')}**")
+        d1, d2, d3, d4, d5 = st.columns(5)
+        d1.metric("Last", _num(sel.get("last")))
+        d2.metric("Entry", _num(sel.get("suggested_entry")))
+        d3.metric("Stop", _num(sel.get("suggested_stop")))
+        d4.metric("Target", _num(sel.get("suggested_target")))
+        d5.metric("R:R", _num(sel.get("rr_ratio")))
+        if sel.get("signal_reason"):
+            st.caption(sel["signal_reason"])
+
+        _render_trade_actions(storage, sel, key_prefix=f"{prefix}_act")
+    else:
+        st.caption("Select a row (checkbox on the left) to highlight it and see its trade levels.")
+
+    with st.expander("Column Guide"):
+        st.markdown("""
+| Column | Description |
+|--------|-------------|
+| trade_signal | Overall signal: STRONG_BUY, BUY_CANDIDATE, SHORT_CANDIDATE, STRONG_SHORT, WATCH_ONLY, AVOID |
+| total_score | Combined score (base 0–100 + MTF 0–30 + S/R 0–25 + relative strength ±10) |
+| regime | ADX-based: TREND (momentum weighted), RANGE (reversion weighted), MIXED, UNKNOWN |
+| momentum_score | EMA/MACD/RSI momentum component (0–40), weighted by regime |
+| reversion_score | RSI extreme/Bollinger Band component (0–40), weighted by regime |
+| breakout_score | Day/opening-range breakout + liquidity window component (0–20) |
+| last / day_change_pct | Last completed 5m close; change vs previous session close |
+| rs_vs_spy / rs_assessment | Day change minus SPY's: OUTPERFORMING / IN_LINE / UNDERPERFORMING (±1%) |
+| suggested_entry / stop / target | ATR-based levels (stop 2.5×ATR floor 0.50%, target 1.5R) |
+| stop_dollars / target_dollars / stop_pct | Risk and reward in $ per share; stop as % of entry |
+| mtf_score / mtf_confluence | Multi-timeframe agreement: 5m + hourly + daily (0/15/30) |
+| hourly_direction / daily_direction | Higher-timeframe trend (LONG/SHORT/NEUTRAL) |
+| model_prob / required_prob | Trained model's P(target before stop), and the cost-adjusted breakeven it must clear. Blank until a model is activated or shadowing; a shadow model fills it in without vetoing anything |
+| cost_pct / cost_ratio | Estimated round-trip cost as % of price, and as a fraction of the stop distance (>15% is vetoed) |
+| sr_score / at_key_level / blocked_ahead | Direction-aware structure score (−25 to +25): rewards a level behind the trade, penalizes one blocking the target |
+| rel_volume | Last 5m bar's volume vs the prior 20 bars' average (2.0 = twice normal) |
+| extension_atr | ATRs from EMA20; STRONG signals beyond ±2.0 downgrade to WATCH_ONLY |
+| avg_dollar_volume | 20-day average of close×volume (liquidity gate) |
+| rsi14 | RSI(14): <30 oversold, >70 overbought |
+| adx14 | Trend strength: >25 trending, <18 ranging |
+| bb_width_pct | Bollinger Band width % — squeeze detection |
+| day_high/low, or_high/low | Day range since 09:30 ET and 09:30–10:00 opening range |
+| market_phase | PRE_MARKET / REGULAR / AFTER_HOURS / CLOSED at scan time |
+        """)
+
+    st.download_button(
+        "Export CSV",
+        display.to_csv(index=False).encode(),
+        file_name=csv_name,
+        mime="text/csv",
+        key=f"{prefix}_csv",
+    )
+
+
+# ── Today Picks (SQL Server, both ML models agree) ───────────────────────────
+
+PICKS_PER_SIDE = 5
+
+_LONG_SIGNALS = ("STRONG_BUY", "BUY_CANDIDATE")
+_SHORT_SIGNALS = ("STRONG_SHORT", "SHORT_CANDIDATE")
+
+# Pick columns shown ahead of the standard Results columns.
+_PICK_LEAD_COLS = (
+    "ticker", "company_name", "price_bucket", "ml_signal", "rec_price",
+    "today_direction", "ml_rank", "ml_conf_pct", "ai_7d_pct", "ai_target", "ai_gate", "intraday_confirms",
+    "earnings",
+)
+
+_PICK_COLUMN_CONFIG = {
+    "company_name": st.column_config.TextColumn("company"),
+    "price_bucket": st.column_config.TextColumn("price bucket"),
+    "ml_signal": st.column_config.TextColumn(
+        "ML signal", help="Direction both SQL Server models agree on"),
+    "rec_price": st.column_config.TextColumn(
+        "rec price", help="Close the ML models predicted from (the prior session's close, "
+                          "from SQL Server) — the price at recommendation"),
+    "today_direction": st.column_config.TextColumn(
+        "today", help="Latest scanned price vs rec price. Compare with ML signal: "
+                      "a BUY that is ▲ UP / a SELL that is ▼ DOWN is moving the predicted way"),
+    "ml_rank": st.column_config.NumberColumn(
+        "rank", help="Rank within its price bucket and side (1 = highest classifier confidence)"),
+    "ml_conf_pct": st.column_config.TextColumn(
+        "ML conf %", help="Gradient Boosting classifier confidence (ml_trading_predictions)"),
+    "ai_7d_pct": st.column_config.TextColumn(
+        "AI 7d %", help="AI Ensemble 7-day predicted move vs the close it predicted from"),
+    "ai_target": st.column_config.TextColumn("AI target"),
+    "ai_gate": st.column_config.TextColumn(
+        "AI gate", help="✅ = the AI model's own confidence gate also passed (stricter, rarer). "
+                        "'—' = direction agrees but the AI model abstained."),
+    "intraday_confirms": st.column_config.TextColumn(
+        "intraday ✓", help="Does this scanner's intraday trade_signal agree with the ML side? "
+                           "✅ agrees · ❌ opposite · — no actionable intraday signal"),
+    "earnings": st.column_config.TextColumn(
+        "earnings", help="⚠️ = earnings report likely inside the 5-day hold — size down."),
+}
+
+
+def _fmt_or_blank(fmt: str):
+    def _f(x):
+        try:
+            return fmt.format(x) if x is not None and x == x else ""
+        except (TypeError, ValueError):
+            return ""
+    return _f
+
+
+_PICK_FORMATS = {
+    "ml_conf_pct": _fmt_or_blank("{:.1f}"),
+    "rec_price": _fmt_or_blank("{:.2f}"),
+    "ai_7d_pct": _fmt_or_blank("{:+.2f}%"),
+    "ai_target": _fmt_or_blank("{:.2f}"),
+}
+
+
+def _intraday_confirms(trade_signal, ml_side: str) -> str:
+    if trade_signal in _LONG_SIGNALS:
+        return "✅" if ml_side == "BUY" else "❌"
+    if trade_signal in _SHORT_SIGNALS:
+        return "✅" if ml_side == "SELL" else "❌"
+    return "—"
+
+
+def _today_direction(last, rec_price) -> str:
+    """▲ UP / ▼ DOWN / ▬ FLAT with % change of the latest price vs the rec price."""
+    try:
+        last, rec_price = float(last), float(rec_price)
+    except (TypeError, ValueError):
+        return "—"
+    if not rec_price or last != last or rec_price != rec_price:
+        return "—"
+    pct = (last - rec_price) / rec_price * 100.0
+    if abs(pct) < 0.005:
+        return "▬ FLAT 0.00%"
+    return f"{'▲ UP' if pct > 0 else '▼ DOWN'} {pct:+.2f}%"
+
+
+def _scan_picks(settings, storage: Storage, tickers: list, min_dollar_volume: float) -> None:
+    """Run the regular scanner over the picks. Tagged source="picks" so it never
+    replaces the watchlist scan on the Results tab, and arm_signals=False so it
+    only scores/displays — no forward-test trades or push alerts are created."""
+    request = ScanRequest(
+        tickers=tickers,
+        min_avg_dollar_volume=min_dollar_volume,
+        signal_mode="All",
+        source="picks",
+        arm_signals=False,
+    )
+    with st.spinner(f"Scanning {len(tickers)} picks…"):
+        try:
+            summary = run_scan(settings, storage, request)
+            st.success(
+                f"Picks scan complete — {summary.tickers_scanned} tickers, "
+                f"{summary.signals_found} intraday signals, {summary.errors} errors"
+            )
+        except Exception as exc:
+            st.error(f"Picks scan failed: {exc}")
+
+
+def _render_today_picks_tab(settings, storage: Storage, signal_mode: str,
+                            min_dollar_volume: float) -> None:
+    from stocks.today_picks import (
+        PRICE_BUCKETS, PicksSourceError, expected_source_date, fetch_today_picks,
+        flatten_picks, is_stale, load_saved_picks, save_picks,
+    )
+
+    if not settings.picks_source_configured:
+        st.info(
+            "Connect the SQL Server source to enable this tab. Add to `.env`:\n\n"
+            "```\nSQL_SERVER=host,port\nSQL_DATABASE=stockdata_db\n"
+            "SQL_USERNAME=...\nSQL_PASSWORD=...\nSQL_DRIVER=ODBC Driver 17 for SQL Server\n```"
+        )
+        return
+
+    saved = load_saved_picks(settings)
+
+    c1, c2, c3 = st.columns([2, 1.2, 4], vertical_alignment="center")
+    fetch_now = c1.button(
+        "📥 Fetch latest picks from SQL Server", type="primary", key="picks_fetch",
+        help="Query the latest run of both ML models, then scan the picks",
+    )
+    rescan_now = c2.button(
+        "▶ Re-scan picks", key="picks_rescan", disabled=not saved,
+        help="Refresh the intraday columns for the current picks (no SQL query)",
+    )
+    c3.caption(
+        f"Top {PICKS_PER_SIDE} Buy + top {PICKS_PER_SIDE} Sell per price bucket where the "
+        "NASDAQ ML classifier and the AI 7-day Ensemble agree."
+    )
+
+    if fetch_now:
+        with st.spinner("Querying SQL Server for the latest predictions…"):
+            try:
+                saved = fetch_today_picks(settings, per_side=PICKS_PER_SIDE)
+                save_picks(settings, saved)
+                rescan_now = True
+            except PicksSourceError as exc:
+                st.error(f"Could not load picks: {exc}")
+            except Exception as exc:
+                st.error(f"Could not load picks: unexpected error: {exc}")
+
+    picks = flatten_picks(saved)
+    if rescan_now and picks:
+        _scan_picks(settings, storage, list(dict.fromkeys(p["ticker"] for p in picks)),
+                    min_dollar_volume)
+
+    if not saved:
+        st.info("No picks loaded yet. Click **📥 Fetch latest picks from SQL Server**.")
+        return
+
+    today = datetime.now(US_EASTERN).date()
+    ml_date, ai_date = saved.get("ml_date"), saved.get("ai_date")
+    fetched = (saved.get("fetched_at") or "").replace("T", " ")[:16]
+    st.caption(
+        f"Classifier run **{ml_date or '—'}** · AI Ensemble run **{ai_date or '—'}** · "
+        f"{saved.get('agreed_total', 0)} tickers agree ({saved.get('agreed_buys', 0)} buy / "
+        f"{saved.get('agreed_sells', 0)} sell) · {len(picks)} picks · fetched {fetched or '—'}"
+    )
+    if is_stale(ml_date, today) or is_stale(ai_date, today):
+        st.warning(
+            f"These picks are not from the latest run — expected runs dated "
+            f"{expected_source_date(today).isoformat()}. Click Fetch; if it stays stale, the "
+            "daily 06:00 prediction job may not have run yet or may have failed."
+        )
+
+    with st.expander("How picks are chosen"):
+        st.markdown(
+            "- **Model 1 — ML classifier** (`ml_trading_predictions`): actionable rows only, "
+            "strength Strong/Moderate, confidence ≥ 55%.\n"
+            "- **Model 2 — AI Ensemble** (`ai_prediction_history`, 7-day): direction = "
+            "predicted price vs that day's close.\n"
+            "- A ticker qualifies when Buy ⇔ AI up, or Sell ⇔ AI down — the same rule as the "
+            "daily briefing email, except Buys and Sells are ranked separately here "
+            "(by classifier confidence).\n"
+            "- The grid below is this dashboard's normal intraday scan of those tickers. "
+            "`intraday ✓` shows whether the intraday signal agrees with the ML side.\n"
+            "- Picks scans only score and display; they don't arm forward-test trades or "
+            "push alerts, and they never replace the watchlist scan on the Results tab.\n"
+            "- The classifier is trained on 5-day **excess** return, so *Buy* means "
+            "\"expected to beat the NASDAQ universe\", not necessarily \"expected to rise\"."
+        )
+
+    meta = {}
+    for p in picks:  # a ticker sits in exactly one bucket/side; keep the first anyway
+        meta.setdefault(p["ticker"], p)
+    snaps = [r for r in storage.load_latest_snapshots("picks") if r["ticker"] in meta]
+    if not snaps:
+        st.info("Picks are loaded but haven't been scanned yet. Click **▶ Re-scan picks**.")
+        st.dataframe(
+            pd.DataFrame([{
+                "ticker": p["ticker"], "company": p.get("company_name"),
+                "price bucket": p["bucket_label"], "ML signal": p["side"], "rank": p["rank"],
+                "price": p.get("price"), "ML conf %": p.get("ml_confidence_pct"),
+                "AI 7d %": p.get("ai_change_pct"),
+            } for p in picks]),
+            use_container_width=True, hide_index=True,
+        )
+        return
+
+    order = {key: i for i, (key, *_r) in enumerate(PRICE_BUCKETS)}
+    df = pd.DataFrame(snaps)
+    m = df["ticker"].map(meta)
+    df["company_name"] = m.map(lambda p: p.get("company_name"))
+    df["price_bucket"] = m.map(lambda p: p["bucket_label"])
+    df["ml_signal"] = m.map(lambda p: "🟢 BUY" if p["side"] == "BUY" else "🔴 SELL")
+    df["rec_price"] = m.map(lambda p: p.get("price"))
+    df["today_direction"] = [
+        _today_direction(last, rec) for last, rec in zip(df["last"], df["rec_price"])
+    ]
+    df["ml_rank"] = m.map(lambda p: p["rank"])
+    df["ml_conf_pct"] = m.map(lambda p: p.get("ml_confidence_pct"))
+    df["ai_7d_pct"] = m.map(lambda p: p.get("ai_change_pct"))
+    df["ai_target"] = m.map(lambda p: p.get("ai_target_price"))
+    df["ai_gate"] = m.map(lambda p: "✅" if p.get("ai_actionable") else "—")
+    df["earnings"] = m.map(lambda p: "⚠️" if p.get("earnings_in_hold") else "")
+    df["intraday_confirms"] = [
+        _intraday_confirms(sig, meta[t]["side"]) for sig, t in zip(df["trade_signal"], df["ticker"])
+    ]
+    df["_b"] = m.map(lambda p: order[p["bucket"]])
+    df["_s"] = m.map(lambda p: 0 if p["side"] == "BUY" else 1)
+    df = df.sort_values(["_b", "_s", "ml_rank"]).drop(columns=["_b", "_s"]).reset_index(drop=True)
+
+    f1, f2 = st.columns(2)
+    bucket_labels = [label for _k, label, *_r in PRICE_BUCKETS]
+    bucket_filter = f1.multiselect("Price bucket", bucket_labels, default=[], key="picks_bucket_filter")
+    side_filter = f2.selectbox("ML side", ["Buy + Sell", "Buy only", "Sell only"], key="picks_side_filter")
+    if bucket_filter:
+        df = df[df["price_bucket"].isin(bucket_filter)]
+    if side_filter == "Buy only":
+        df = df[df["ml_signal"].str.contains("BUY")]
+    elif side_filter == "Sell only":
+        df = df[df["ml_signal"].str.contains("SELL")]
+    if df.empty:
+        st.info("No picks match these filters.")
+        return
+
+    _render_results_view(
+        storage, df.reset_index(drop=True), signal_mode, storage.load_latest_scan_run("picks"),
+        prefix="picks",
+        lead_cols=_PICK_LEAD_COLS,
+        column_config=_PICK_COLUMN_CONFIG,
+        extra_formats=_PICK_FORMATS,
+        csv_name="today_picks.csv",
+    )
+
+    missing = [t for t in meta if t not in set(r["ticker"] for r in snaps)]
+    if missing:
+        st.caption("Picked but not in the scan (no intraday data): " + ", ".join(missing))
+
+
+# ── Sticky navigation ────────────────────────────────────────────────────────
+# st.tabs is client-side only: the server can't read or set the selected tab, and
+# the browser snaps back to the first tab whenever the elements above it change
+# (e.g. a "Scan complete" banner on an auto-refresh rerun) or the page reloads.
+# This bar is a server-side widget instead: the choice lives in session state and
+# in the URL (?tab=...), so it survives auto-refresh, reruns and browser reloads.
+
+SCANNER_TABS = [
+    "Results", "Today Picks", "Alerts", "Paper Trades", "Watchlist", "Performance",
+    "Model", "Scan Logs", "Settings",
+]
+PAGES = ["Stock Scanner", "Live Quotes"]
+
+
+def _slug(label: str) -> str:
+    return label.lower().replace(" ", "-")
+
+
+def _sticky_choice(state_key: str, param: str, options: list) -> None:
+    """Seed ``state_key`` from the URL on a fresh session; validate it after."""
+    if st.session_state.get(state_key) not in options:
+        wanted = st.query_params.get(param, "")
+        st.session_state[state_key] = next(
+            (o for o in options if _slug(o) == wanted), options[0]
+        )
+
+
+def _sync_param(state_key: str, param: str) -> None:
+    st.query_params[param] = _slug(st.session_state[state_key])
+
+
+_TAB_BAR_CSS = """
+<style>
+.st-key-scanner_tab_bar div[role="radiogroup"] {
+    gap: 0; flex-wrap: wrap;
+    border-bottom: 1px solid rgba(128, 128, 128, 0.35);
+}
+.st-key-scanner_tab_bar div[role="radiogroup"] > label {
+    margin: 0; padding: 0.5rem 1rem 0.45rem;
+    border-bottom: 3px solid transparent; cursor: pointer;
+}
+.st-key-scanner_tab_bar div[role="radiogroup"] > label > div:first-child {
+    display: none;  /* hide the radio dot */
+}
+.st-key-scanner_tab_bar div[role="radiogroup"] > label:has(input:checked) {
+    border-bottom-color: #ff4b4b; color: #ff4b4b; font-weight: 600;
+}
+.st-key-scanner_tab_bar div[role="radiogroup"] > label:hover { color: #ff4b4b; }
+</style>
+"""
+
+
+def _sticky_tab_bar() -> str:
+    _sticky_choice("scanner_tab", "tab", SCANNER_TABS)
+    _sync_param("scanner_tab", "tab")
+    st.markdown(_TAB_BAR_CSS, unsafe_allow_html=True)
+    with st.container(key="scanner_tab_bar"):
+        return st.radio(
+            "Section", SCANNER_TABS, key="scanner_tab", horizontal=True,
+            label_visibility="collapsed",
+            on_change=_sync_param, args=("scanner_tab", "tab"),
+        )
+
+
 # ── Scanner page ─────────────────────────────────────────────────────────────
 
 def _page_scanner(
@@ -863,255 +1467,30 @@ def _page_scanner(
         st.success(st.session_state.paper_flash)
         st.session_state.paper_flash = ""
 
-    (tab_results, tab_alerts, tab_paper, tab_watchlist, tab_perf,
-     tab_model, tab_logs, tab_settings) = st.tabs(
-        ["Results", "Alerts", "Paper Trades", "Watchlist", "Performance", "Model",
-         "Scan Logs", "Settings"]
-    )
+    active_tab = _sticky_tab_bar()
 
-    with tab_alerts:
+    if active_tab == "Today Picks":
+        _render_today_picks_tab(settings, storage, signal_mode, min_dollar_volume)
+
+    if active_tab == "Alerts":
         _render_alerts_tab(storage)
 
     # ── Results tab ──────────────────────────────────────────────────────────
-    with tab_results:
+    if active_tab == "Results":
         rows = storage.load_latest_snapshots()
         if not rows:
             st.info("No scan results yet. Click 'Run Scan' to start.")
         else:
-            df = pd.DataFrame(rows)
-
-            # Relative Strength vs SPY
-            if "rs_vs_spy" in df.columns and df["rs_vs_spy"].notna().any():
-                with st.expander("Relative Strength vs SPY (day change % minus SPY's)", expanded=True):
-                    rs_df = (
-                        df[["ticker", "rs_vs_spy"]]
-                        .dropna()
-                        .rename(columns={"rs_vs_spy": "RS vs SPY (%)"})
-                        .sort_values("RS vs SPY (%)", ascending=False)
-                    )
-                    st.bar_chart(rs_df.set_index("ticker"), height=220)
-                    spy_chg = df["spy_change_pct"].dropna()
-                    if len(spy_chg):
-                        st.caption(f"SPY day change: {spy_chg.iloc[0]:+.2f}%. Positive RS = outperforming the market today.")
-
-            # Metrics row
-            m1, m2, m3, m4 = st.columns(4)
-            last_run = storage.load_latest_scan_run()
-            last_ts = last_run.get("finished_at", "—") if last_run else "—"
-            m1.metric("Tickers Scanned", len(df))
-            m2.metric("Actionable", len(df[df["trade_signal"].isin(["STRONG_BUY", "BUY_CANDIDATE", "STRONG_SHORT", "SHORT_CANDIDATE"])]))
-            m3.metric("Avg Score", f"{df['total_score'].mean():.1f}")
-            m4.metric("Last Scan (UTC)", last_ts)
-
-            # Data staleness caption
-            if "as_of" in df.columns and df["as_of"].notna().any():
-                try:
-                    newest = pd.to_datetime(df["as_of"], utc=True, format="ISO8601").max()
-                    age_min = (datetime.now(timezone.utc) - newest.to_pydatetime()).total_seconds() / 60
-                    st.caption(f"Last completed 5m bar: {newest.strftime('%Y-%m-%d %H:%M UTC')} ({age_min:.0f} min ago)")
-                except Exception:
-                    pass
-
-            # Filters
-            fc1, fc2, fc3 = st.columns(3)
-            all_tickers = sorted(df["ticker"].unique().tolist())
-            all_signals = sorted(df["trade_signal"].unique().tolist())
-            ticker_filter = fc1.multiselect("Filter tickers", all_tickers, default=[])
-            signal_filter = fc2.multiselect("Filter signals", all_signals, default=[])
-            mtf_filter = fc3.selectbox("MTF Confluence", ["All", "Full Confluence Only", "Partial+"])
-
-            filtered = df.copy()
-            if ticker_filter:
-                filtered = filtered[filtered["ticker"].isin(ticker_filter)]
-            if signal_filter:
-                filtered = filtered[filtered["trade_signal"].isin(signal_filter)]
-            if mtf_filter == "Full Confluence Only" and "mtf_confluence" in filtered.columns:
-                filtered = filtered[filtered["mtf_confluence"] == "FULL"]
-            elif mtf_filter == "Partial+" and "mtf_confluence" in filtered.columns:
-                filtered = filtered[filtered["mtf_confluence"].isin(["FULL", "PARTIAL"])]
-
-            # Apply signal mode filter
-            if signal_mode == "Momentum":
-                filtered = filtered[filtered["momentum_score"] >= filtered["reversion_score"]]
-            elif signal_mode == "Mean Reversion":
-                filtered = filtered[filtered["reversion_score"] >= filtered["momentum_score"]]
-            elif signal_mode == "Day Breakout":
-                filtered = filtered[filtered["breakout_score"] > 0]
-
-            display_cols = [
-                "ticker", "trade_signal", "total_score", "regime",
-                "model_prob", "required_prob",
-                "momentum_score", "reversion_score", "breakout_score",
-                "mtf_score", "mtf_confluence",
-                "last", "day_change_pct", "rs_vs_spy", "rs_assessment",
-                "suggested_entry", "suggested_stop", "suggested_target",
-                "stop_dollars", "target_dollars", "stop_pct", "rr_ratio",
-                "cost_pct", "cost_ratio",
-                "hourly_direction", "daily_direction",
-                "sr_score", "at_key_level", "blocked_ahead",
-                "nearest_support", "nearest_resistance",
-                "avg_dollar_volume", "rel_volume",
-                "rsi14", "adx14", "macd_histogram", "ema9", "ema20",
-                "atr14", "extension_atr", "bb_width_pct",
-                "day_high", "day_low", "or_high", "or_low",
-                "market_phase", "signal_reason", "as_of",
-            ]
-            available_cols = [c for c in display_cols if c in filtered.columns]
-
-            # User-defined column order, persisted across sessions
-            saved_order = _load_prefs().get("results_column_order") or available_cols
-            saved_order = [c for c in saved_order if c in available_cols] or available_cols
-
-            def _reset_column_order():
-                st.session_state.results_col_order = available_cols
-
-            with st.expander("⚙️ Arrange Columns"):
-                st.caption(
-                    "Columns display in the order you select them — remove one to hide it, "
-                    "re-add it to move it to the end. Your arrangement is saved between sessions."
-                )
-                ordered_cols = st.multiselect(
-                    "Visible columns (selection order = display order)",
-                    options=available_cols,
-                    default=saved_order,
-                    key="results_col_order",
-                )
-                st.button("Reset to default order", on_click=_reset_column_order)
-
-            if not ordered_cols:
-                ordered_cols = available_cols
-            if ordered_cols != saved_order:
-                _save_prefs({"results_column_order": ordered_cols})
-
-            data = filtered.reset_index(drop=True)
-            display = data[ordered_cols].copy()
-            if "trade_signal" in display.columns:
-                display["trade_signal"] = display["trade_signal"].apply(_signal_badge)
-
-            def _fmt2(x):
-                try:
-                    return f"{x:.2f}" if x is not None and x == x else ""
-                except (TypeError, ValueError):
-                    return ""
-
-            def _fmt_mm(x):
-                try:
-                    return f"${x/1e6:,.0f}M" if x is not None and x == x else ""
-                except (TypeError, ValueError):
-                    return ""
-
-            fmt_map = {c: _fmt2 for c in [
-                "last", "close", "ema9", "ema20",
-                "nearest_support", "nearest_resistance",
-                "suggested_entry", "suggested_stop", "suggested_target",
-                "stop_dollars", "target_dollars",
-                "day_high", "day_low", "or_high", "or_low", "atr14",
-            ] if c in display.columns}
-            if "avg_dollar_volume" in display.columns:
-                fmt_map["avg_dollar_volume"] = _fmt_mm
-
-            # Selection made on the previous rerun — used to paint the full row
-            selected_set: set = set()
-            grid_state = st.session_state.get("results_grid")
-            if grid_state:
-                selected_set = {
-                    r for r in grid_state.get("selection", {}).get("rows", [])
-                    if r < len(display)
-                }
-
-            # Key-level flags come from the full data so the highlight survives
-            # even when the at_key_level column itself is hidden by the user.
-            key_flags = data["at_key_level"] if "at_key_level" in data.columns else None
-
-            def _style_row(row):
-                if row.name in selected_set:
-                    return ["background-color: #cce0ff; color: #000000; font-weight: 600"] * len(row)
-                flag = key_flags.iloc[row.name] if key_flags is not None else None
-                if pd.notna(flag) and flag:
-                    return ["background-color: #fff3b0; color: #000000"] * len(row)
-                return [""] * len(row)
-
-            # Link a copy: `display` itself feeds the CSV export, which keeps plain tickers.
-            grid = (display.assign(ticker=_tv_links(display["ticker"]))
-                    if "ticker" in display.columns else display)
-            styled = grid.style.format(fmt_map, na_rep="").apply(_style_row, axis=1)
-
-            event = st.dataframe(
-                styled,
-                use_container_width=True,
-                hide_index=True,
-                column_config={"ticker": _tv_link_column()},
-                on_select="rerun",
-                selection_mode="single-row",
-                key="results_grid",
-            )
-
-            sel_rows = [r for r in (event.selection.rows if event else []) if r < len(data)]
-            if sel_rows:
-                sel = data.iloc[sel_rows[0]]
-
-                def _num(v):
-                    try:
-                        return f"{float(v):.2f}"
-                    except (TypeError, ValueError):
-                        return "—"
-
-                st.markdown(f"**Selected:** {_signal_badge(sel.get('trade_signal', ''))} — **{sel.get('ticker', '')}**")
-                d1, d2, d3, d4, d5 = st.columns(5)
-                d1.metric("Last", _num(sel.get("last")))
-                d2.metric("Entry", _num(sel.get("suggested_entry")))
-                d3.metric("Stop", _num(sel.get("suggested_stop")))
-                d4.metric("Target", _num(sel.get("suggested_target")))
-                d5.metric("R:R", _num(sel.get("rr_ratio")))
-                if sel.get("signal_reason"):
-                    st.caption(sel["signal_reason"])
-
-                _render_trade_actions(storage, sel)
-            else:
-                st.caption("Select a row (checkbox on the left) to highlight it and see its trade levels.")
-
-            with st.expander("Column Guide"):
-                st.markdown("""
-| Column | Description |
-|--------|-------------|
-| trade_signal | Overall signal: STRONG_BUY, BUY_CANDIDATE, SHORT_CANDIDATE, STRONG_SHORT, WATCH_ONLY, AVOID |
-| total_score | Combined score (base 0–100 + MTF 0–30 + S/R 0–25 + relative strength ±10) |
-| regime | ADX-based: TREND (momentum weighted), RANGE (reversion weighted), MIXED, UNKNOWN |
-| momentum_score | EMA/MACD/RSI momentum component (0–40), weighted by regime |
-| reversion_score | RSI extreme/Bollinger Band component (0–40), weighted by regime |
-| breakout_score | Day/opening-range breakout + liquidity window component (0–20) |
-| last / day_change_pct | Last completed 5m close; change vs previous session close |
-| rs_vs_spy / rs_assessment | Day change minus SPY's: OUTPERFORMING / IN_LINE / UNDERPERFORMING (±1%) |
-| suggested_entry / stop / target | ATR-based levels (stop 2.5×ATR floor 0.50%, target 1.5R) |
-| stop_dollars / target_dollars / stop_pct | Risk and reward in $ per share; stop as % of entry |
-| mtf_score / mtf_confluence | Multi-timeframe agreement: 5m + hourly + daily (0/15/30) |
-| hourly_direction / daily_direction | Higher-timeframe trend (LONG/SHORT/NEUTRAL) |
-| model_prob / required_prob | Trained model's P(target before stop), and the cost-adjusted breakeven it must clear. Blank until a model is activated or shadowing; a shadow model fills it in without vetoing anything |
-| cost_pct / cost_ratio | Estimated round-trip cost as % of price, and as a fraction of the stop distance (>15% is vetoed) |
-| sr_score / at_key_level / blocked_ahead | Direction-aware structure score (−25 to +25): rewards a level behind the trade, penalizes one blocking the target |
-| rel_volume | Last 5m bar's volume vs the prior 20 bars' average (2.0 = twice normal) |
-| extension_atr | ATRs from EMA20; STRONG signals beyond ±2.0 downgrade to WATCH_ONLY |
-| avg_dollar_volume | 20-day average of close×volume (liquidity gate) |
-| rsi14 | RSI(14): <30 oversold, >70 overbought |
-| adx14 | Trend strength: >25 trending, <18 ranging |
-| bb_width_pct | Bollinger Band width % — squeeze detection |
-| day_high/low, or_high/low | Day range since 09:30 ET and 09:30–10:00 opening range |
-| market_phase | PRE_MARKET / REGULAR / AFTER_HOURS / CLOSED at scan time |
-                """)
-
-            st.download_button(
-                "Export CSV",
-                display.to_csv(index=False).encode(),
-                file_name="stock_scan.csv",
-                mime="text/csv",
+            _render_results_view(
+                storage, pd.DataFrame(rows), signal_mode, storage.load_latest_scan_run(),
             )
 
     # ── Paper Trades tab ─────────────────────────────────────────────────────
-    with tab_paper:
+    if active_tab == "Paper Trades":
         _render_paper_tab(storage)
 
     # ── Watchlist tab ────────────────────────────────────────────────────────
-    with tab_watchlist:
+    if active_tab == "Watchlist":
         st.subheader("Add to Watchlist")
         with st.form("add_watchlist"):
             wc1, wc2, wc3 = st.columns(3)
@@ -1163,7 +1542,7 @@ def _page_scanner(
                 st.dataframe(pd.DataFrame(closed), use_container_width=True, hide_index=True)
 
     # ── Performance tab ───────────────────────────────────────────────────────
-    with tab_perf:
+    if active_tab == "Performance":
         outcomes = storage.load_trade_outcomes(limit=10000)
         if not outcomes:
             st.info(
@@ -1292,7 +1671,7 @@ def _page_scanner(
                 st.caption("Each scan checks these against their ATR stop/target; a touch records a WIN/LOSS outcome.")
 
     # ── Model tab ────────────────────────────────────────────────────────────
-    with tab_model:
+    if active_tab == "Model":
         st.subheader("Direction Model")
         st.caption(
             "The rules-based score proposes a setup; this model decides whether the "
@@ -1595,7 +1974,7 @@ sample size.
         )
 
     # ── Scan Logs tab ─────────────────────────────────────────────────────────
-    with tab_logs:
+    if active_tab == "Scan Logs":
         logs = storage.load_scan_logs()
         if not logs:
             st.info("No scan logs yet.")
@@ -1603,7 +1982,7 @@ sample size.
             st.dataframe(pd.DataFrame(logs), use_container_width=True, hide_index=True)
 
     # ── Settings tab ──────────────────────────────────────────────────────────
-    with tab_settings:
+    if active_tab == "Settings":
         last_run = storage.load_latest_scan_run()
         if last_run:
             st.json(last_run)
@@ -1732,10 +2111,11 @@ def main() -> None:
             f"{since_txt} were not delivered. Latest error: {streak['error']}"
         )
 
+    _sticky_choice("page", "page", PAGES)
+    _sync_param("page", "page")
     page = st.sidebar.radio(
-        "Page",
-        ["Stock Scanner", "Live Quotes"],
-        label_visibility="collapsed",
+        "Page", PAGES, key="page", label_visibility="collapsed",
+        on_change=_sync_param, args=("page", "page"),
     )
 
     # Off-hours no page timer runs, so a tab left open overnight would sit idle

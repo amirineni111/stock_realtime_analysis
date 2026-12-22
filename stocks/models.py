@@ -103,6 +103,10 @@ class ScanRequest(BaseModel):
     tickers: List[str]
     min_avg_dollar_volume: float = 0.0  # 0 disables the liquidity gate
     signal_mode: str = "All"
+    # "watchlist" (Results tab / headless runner) or "picks" (Today Picks tab).
+    source: str = "watchlist"
+    # False = score and display only: don't arm forward-test trades or alerts.
+    arm_signals: bool = True
 
 
 class ArmedSignal(BaseModel):

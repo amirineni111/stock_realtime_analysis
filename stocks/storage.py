@@ -239,6 +239,12 @@ class Storage:
 
         # Additive column migrations, safe to re-run on every startup.
         migrations = {
+            # Which scan produced the run: "watchlist" (Results tab, headless runner)
+            # or "picks" (Today Picks tab). Kept apart so neither view shows, or
+            # prunes away, the other's latest scan.
+            "stock_scan_runs": [
+                ("source", "TEXT DEFAULT 'watchlist'"),
+            ],
             "stock_snapshots": [
                 ("blocked_ahead", "INTEGER DEFAULT 0"),
                 ("rel_volume", "REAL"),
@@ -336,10 +342,11 @@ class Storage:
 
     # ── Scan run lifecycle ──────────────────────────────────────────────────
 
-    def start_scan(self) -> int:
+    def start_scan(self, source: str = "watchlist") -> int:
         with self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO stock_scan_runs (started_at) VALUES (CURRENT_TIMESTAMP)"
+                "INSERT INTO stock_scan_runs (started_at, source) VALUES (CURRENT_TIMESTAMP, ?)",
+                (source,),
             )
             return cur.lastrowid
 
@@ -350,18 +357,21 @@ class Storage:
                 "tickers_scanned=?, summary_json=? WHERE id=?",
                 (summary.tickers_scanned, summary.model_dump_json(), scan_id),
             )
-            # Prune old runs
+            # Prune old runs — the newest MAX_SCAN_RUNS per source, so a minute-by-
+            # minute watchlist auto-refresh can't evict the (manual) picks scan.
             conn.execute(
-                "DELETE FROM stock_snapshots WHERE scan_id NOT IN "
-                f"(SELECT id FROM stock_scan_runs ORDER BY id DESC LIMIT {MAX_SCAN_RUNS})"
+                "DELETE FROM stock_scan_runs WHERE id NOT IN ("
+                "  SELECT id FROM ("
+                "    SELECT id, ROW_NUMBER() OVER ("
+                "      PARTITION BY COALESCE(source, 'watchlist') ORDER BY id DESC) AS rn"
+                "    FROM stock_scan_runs"
+                f"  ) WHERE rn <= {MAX_SCAN_RUNS})"
             )
             conn.execute(
-                "DELETE FROM stock_scan_logs WHERE scan_id NOT IN "
-                f"(SELECT id FROM stock_scan_runs ORDER BY id DESC LIMIT {MAX_SCAN_RUNS})"
+                "DELETE FROM stock_snapshots WHERE scan_id NOT IN (SELECT id FROM stock_scan_runs)"
             )
             conn.execute(
-                f"DELETE FROM stock_scan_runs WHERE id NOT IN "
-                f"(SELECT id FROM stock_scan_runs ORDER BY id DESC LIMIT {MAX_SCAN_RUNS})"
+                "DELETE FROM stock_scan_logs WHERE scan_id NOT IN (SELECT id FROM stock_scan_runs)"
             )
 
     def log_ticker(self, scan_id: int, ticker: str, signal: Optional[str], error: Optional[str]) -> None:
@@ -418,28 +428,35 @@ class Storage:
                 rows,
             )
 
-    def load_latest_snapshots(self) -> list:
+    _LATEST_FINISHED = (
+        "(SELECT MAX(id) FROM stock_scan_runs WHERE finished_at IS NOT NULL "
+        "AND COALESCE(source, 'watchlist') = ?)"
+    )
+
+    def load_latest_snapshots(self, source: str = "watchlist") -> list:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM stock_snapshots WHERE scan_id = "
-                "(SELECT MAX(id) FROM stock_scan_runs WHERE finished_at IS NOT NULL) "
-                "ORDER BY total_score DESC"
+                f"SELECT * FROM stock_snapshots WHERE scan_id = {self._LATEST_FINISHED} "
+                "ORDER BY total_score DESC",
+                (source,),
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def load_scan_logs(self) -> list:
+    def load_scan_logs(self, source: str = "watchlist") -> list:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM stock_scan_logs WHERE scan_id = "
-                "(SELECT MAX(id) FROM stock_scan_runs WHERE finished_at IS NOT NULL) "
-                "ORDER BY created_at"
+                f"SELECT * FROM stock_scan_logs WHERE scan_id = {self._LATEST_FINISHED} "
+                "ORDER BY created_at",
+                (source,),
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def load_latest_scan_run(self) -> Optional[dict]:
+    def load_latest_scan_run(self, source: str = "watchlist") -> Optional[dict]:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM stock_scan_runs ORDER BY id DESC LIMIT 1"
+                "SELECT * FROM stock_scan_runs WHERE COALESCE(source, 'watchlist') = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (source,),
             ).fetchone()
         return dict(row) if row else None
 

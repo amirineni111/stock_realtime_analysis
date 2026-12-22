@@ -257,7 +257,7 @@ def run_scan(
 ) -> ScanSummary:
     client = _shared_client
     summary = ScanSummary()
-    scan_id = storage.start_scan()
+    scan_id = storage.start_scan(request.source)
 
     tickers = list(dict.fromkeys(request.tickers))
     fetch_list = tickers + ([BENCHMARK] if BENCHMARK not in tickers else [])
@@ -463,6 +463,7 @@ def run_scan(
             and not thin_edge
             and not opening_chop
             and market_open
+            and request.arm_signals
         ):
             direction = -1 if "SHORT" in s.trade_signal else 1
             try:

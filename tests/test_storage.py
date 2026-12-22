@@ -119,3 +119,38 @@ def test_scan_lifecycle(storage: Storage):
     run = storage.load_latest_scan_run()
     assert run["tickers_scanned"] == 1
     assert run["finished_at"] is not None
+
+
+def _scan(storage: Storage, source: str, ticker: str) -> int:
+    from stocks.models import ScanSummary, StockSnapshot
+    scan_id = storage.start_scan(source)
+    storage.save_snapshots(scan_id, [StockSnapshot(ticker=ticker)])
+    storage.log_ticker(scan_id, ticker, "AVOID", None)
+    storage.finish_scan(scan_id, ScanSummary(tickers_scanned=1))
+    return scan_id
+
+
+def test_scan_sources_are_isolated(storage: Storage):
+    _scan(storage, "watchlist", "AAPL")
+    _scan(storage, "picks", "ALB")
+    assert [r["ticker"] for r in storage.load_latest_snapshots()] == ["AAPL"]
+    assert [r["ticker"] for r in storage.load_latest_snapshots("picks")] == ["ALB"]
+    assert [r["ticker"] for r in storage.load_scan_logs()] == ["AAPL"]
+    assert storage.load_latest_scan_run()["source"] == "watchlist"
+    assert storage.load_latest_scan_run("picks")["source"] == "picks"
+
+
+def test_watchlist_churn_does_not_prune_picks_scan(storage: Storage):
+    from stocks.storage import MAX_SCAN_RUNS
+    _scan(storage, "picks", "ALB")
+    for _ in range(MAX_SCAN_RUNS + 5):
+        _scan(storage, "watchlist", "AAPL")
+    assert [r["ticker"] for r in storage.load_latest_snapshots("picks")] == ["ALB"]
+    with storage._connect() as conn:
+        n_watch = conn.execute(
+            "SELECT COUNT(*) FROM stock_scan_runs WHERE source='watchlist'").fetchone()[0]
+        orphans = conn.execute(
+            "SELECT COUNT(*) FROM stock_snapshots WHERE scan_id NOT IN "
+            "(SELECT id FROM stock_scan_runs)").fetchone()[0]
+    assert n_watch == MAX_SCAN_RUNS
+    assert orphans == 0

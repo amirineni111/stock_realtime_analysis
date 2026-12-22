@@ -18,6 +18,22 @@ class AppSettings(BaseModel):
     polygon_calls_per_minute: float = 5.0
     # Opt-in: no new trades/alerts while SPY is below its 50-day average.
     market_regime_gate: bool = False
+    # Read-only SQL Server source for the "Today Picks" tab: the daily NASDAQ ML
+    # classifier (ml_trading_predictions) + AI 7-day Ensemble (ai_prediction_history)
+    # in stockdata_db. Empty server = tab shows setup instructions instead.
+    sql_server: str = ""
+    sql_database: str = "stockdata_db"
+    sql_username: str = ""
+    sql_password: str = ""
+    sql_driver: str = "ODBC Driver 17 for SQL Server"
+    sql_trusted_connection: bool = False
+    sql_login_timeout_seconds: int = 10
+
+    @property
+    def picks_source_configured(self) -> bool:
+        if not (self.sql_server and self.sql_database):
+            return False
+        return self.sql_trusted_connection or bool(self.sql_username and self.sql_password)
 
 
 def _default_db_path() -> Path:
@@ -34,6 +50,10 @@ def _resolve_db_path(value: Optional[str] = None) -> Path:
     return Path(os.path.expanduser(os.path.expandvars(raw_path)))
 
 
+def _truthy(value: Optional[str]) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def get_settings() -> AppSettings:
     load_dotenv()
     return AppSettings(
@@ -41,6 +61,12 @@ def get_settings() -> AppSettings:
         alert_webhook_url=(os.getenv("STOCKS_ALERT_WEBHOOK_URL") or "").strip(),
         polygon_api_key=(os.getenv("POLYGON_API_KEY") or "").strip(),
         polygon_calls_per_minute=float(os.getenv("POLYGON_CALLS_PER_MINUTE") or 5.0),
-        market_regime_gate=(os.getenv("STOCKS_MARKET_REGIME_GATE") or "").strip().lower()
-        in ("1", "true", "yes", "on"),
+        market_regime_gate=_truthy(os.getenv("STOCKS_MARKET_REGIME_GATE")),
+        sql_server=(os.getenv("SQL_SERVER") or "").strip(),
+        sql_database=(os.getenv("SQL_DATABASE") or "stockdata_db").strip(),
+        sql_username=(os.getenv("SQL_USERNAME") or "").strip(),
+        sql_password=os.getenv("SQL_PASSWORD") or "",
+        sql_driver=(os.getenv("SQL_DRIVER") or "ODBC Driver 17 for SQL Server").strip(),
+        sql_trusted_connection=_truthy(os.getenv("SQL_TRUSTED_CONNECTION")),
+        sql_login_timeout_seconds=int(os.getenv("SQL_LOGIN_TIMEOUT_SECONDS") or 10),
     )

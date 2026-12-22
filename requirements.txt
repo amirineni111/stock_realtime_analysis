@@ -7,4 +7,5 @@ streamlit==1.39.0
 streamlit-autorefresh==1.0.1
 tzdata==2024.1
 certifi>=2024.2.2
+pyodbc>=5.1.0
 pytest==8.3.3
