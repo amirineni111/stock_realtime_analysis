@@ -1,7 +1,7 @@
 from __future__ import annotations
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
-from typing import Optional
+from typing import List, Optional
 from zoneinfo import ZoneInfo
 
 US_EASTERN = ZoneInfo("America/New_York")
@@ -82,6 +82,20 @@ def nyse_holidays(year: int) -> frozenset:
 
 def is_trading_day(d: date) -> bool:
     return d.weekday() < 5 and d not in nyse_holidays(d.year)
+
+
+def recent_completed_sessions(n: int, now: Optional[datetime] = None) -> List[date]:
+    """The last ``n`` NYSE sessions that have closed (16:00 ET) by ``now``, oldest first."""
+    local = _to_eastern(now)
+    day = local.date()
+    if local.time() < REGULAR_END:
+        day -= timedelta(days=1)
+    out: List[date] = []
+    while len(out) < n:
+        if is_trading_day(day):
+            out.append(day)
+        day -= timedelta(days=1)
+    return out[::-1]
 
 
 def next_regular_open(now: Optional[datetime] = None) -> datetime:

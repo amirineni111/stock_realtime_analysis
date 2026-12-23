@@ -1,12 +1,19 @@
 from datetime import date
 
+import pytest
+
+from stocks import today_picks as tp
 from stocks.config import AppSettings
+from stocks.models import StockBar
 from stocks.today_picks import (
     _normalise,
     bucket_of,
     expected_source_date,
+    fetch_pick_marks,
     is_stale,
+    pick_progress,
     rank_picks,
+    sessions_since,
 )
 
 
@@ -100,3 +107,55 @@ def test_flatten_and_roundtrip(tmp_path):
     save_picks(settings, data)
     assert flatten_picks(load_saved_picks(settings)) == flat
     assert flatten_picks(None) == []
+
+
+@pytest.mark.parametrize("side,last,status", [
+    ("BUY", 101.0, "as predicted"), ("BUY", 99.0, "against"),
+    ("SELL", 99.0, "as predicted"), ("SELL", 101.0, "against"),
+    ("BUY", 100.1, "flat"), ("SELL", 100.1, "flat"), ("SELL", 100.0, "flat"),
+])
+def test_pick_progress(side, last, status):
+    move, got = pick_progress(side, 100.0, last)
+    assert got == status
+    assert move == pytest.approx(last - 100.0)
+
+
+@pytest.mark.parametrize("rec,last", [
+    (None, 10.0), (0.0, 10.0), (10.0, None), (float("nan"), 10.0), (10.0, float("nan"))])
+def test_pick_progress_unusable_price(rec, last):
+    assert pick_progress("BUY", rec, last) == (None, None)
+
+
+def test_sessions_since():
+    assert sessions_since("2026-12-22", date(2026, 12, 22)) == 0
+    assert sessions_since("2026-12-22", date(2026, 12, 23)) == 1
+    # Christmas Friday and the weekend don't count: Dec 23, 24, 28.
+    assert sessions_since("2026-12-22", date(2026, 12, 28)) == 3
+    assert sessions_since(None, date(2026, 12, 28)) == 0
+
+
+def _bar(ticker, ts, close):
+    return StockBar(ticker=ticker, timeframe="5m", timestamp=ts,
+                    open=close, high=close, low=close, close=close)
+
+
+def test_fetch_pick_marks(monkeypatch):
+    class FakeClient:
+        def get_bars(self, tickers, interval):
+            assert (list(tickers), interval) == (["AAA", "GONE", "SPY"], "5m")
+            return {
+                "AAA": [_bar("AAA", "2026-12-22T20:55:00+00:00", 10.0),
+                        _bar("AAA", "2026-12-23T18:25:00+00:00", 11.0)],
+                "GONE": [],
+                "SPY": [_bar("SPY", "2026-12-22T14:30:00+00:00", 90.0),
+                        _bar("SPY", "2026-12-22T20:55:00+00:00", 100.0),
+                        _bar("SPY", "2026-12-23T18:25:00+00:00", 101.0)],
+            }
+
+    monkeypatch.setattr(tp, "_marks_client", FakeClient())
+    marks = fetch_pick_marks(["AAA", "GONE"], "2026-12-22")
+    assert marks["last"] == {"AAA": 11.0}
+    assert marks["as_of"] == "2026-12-23T18:25:00+00:00"
+    assert marks["spy_move_pct"] == pytest.approx(1.0)
+    # A pick older than the 5-day window still gets prices, just no SPY context.
+    assert fetch_pick_marks(["AAA", "GONE"], "2026-12-01")["spy_move_pct"] is None

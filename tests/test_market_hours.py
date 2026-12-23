@@ -12,6 +12,7 @@ from stocks.market_hours import (
     nyse_holidays,
     opening_range_end_utc,
     phase_badge_color,
+    recent_completed_sessions,
 )
 
 ET = ZoneInfo("America/New_York")
@@ -116,3 +117,16 @@ def test_next_regular_open():
     assert next_regular_open(datetime(2026, 11, 25, 20, 0, tzinfo=ET)) == datetime(2026, 11, 27, 9, 30, tzinfo=ET)
     # Thursday before the observed July 4th (Fri Jul 3 2026) -> Monday.
     assert next_regular_open(datetime(2026, 7, 2, 16, 30, tzinfo=ET)) == datetime(2026, 7, 6, 9, 30, tzinfo=ET)
+
+
+def test_recent_completed_sessions():
+    # Wed Dec 23, mid-session: today hasn't closed, and the weekend is skipped.
+    mid = datetime(2026, 12, 23, 13, 0, tzinfo=ET)
+    assert recent_completed_sessions(4, mid) == [
+        date(2026, 12, 17), date(2026, 12, 18), date(2026, 12, 21), date(2026, 12, 22)]
+    # From the 16:00 close on, today counts.
+    assert recent_completed_sessions(1, mid.replace(hour=15, minute=59)) == [date(2026, 12, 22)]
+    assert recent_completed_sessions(1, mid.replace(hour=16)) == [date(2026, 12, 23)]
+    # Mon Dec 28, pre-market: Christmas Friday and the weekend are not sessions.
+    monday = datetime(2026, 12, 28, 8, 0, tzinfo=ET)
+    assert recent_completed_sessions(2, monday) == [date(2026, 12, 23), date(2026, 12, 24)]

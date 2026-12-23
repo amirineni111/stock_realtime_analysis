@@ -3,6 +3,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
@@ -818,6 +819,7 @@ def _render_results_view(
     column_config: dict = None,
     extra_formats: dict = None,
     csv_name: str = "stock_scan.csv",
+    rs_chart: bool = True,
 ) -> None:
     """The Results grid: RS chart, metrics, filters, arrangeable columns, row
     selection with trade levels + paper-trade actions, column guide, CSV export.
@@ -825,10 +827,11 @@ def _render_results_view(
     Shared by the Results tab (watchlist scan) and the Today Picks tab (scan of the
     SQL Server picks). ``prefix`` namespaces every widget key and the saved column
     order so the two copies stay independent; ``lead_cols`` are extra columns shown
-    first (e.g. the ML pick columns)."""
+    first (e.g. the ML pick columns). ``rs_chart=False`` drops the RS chart, for a
+    caller that draws its own."""
 
     # Relative Strength vs SPY
-    if "rs_vs_spy" in df.columns and df["rs_vs_spy"].notna().any():
+    if rs_chart and "rs_vs_spy" in df.columns and df["rs_vs_spy"].notna().any():
         with st.expander("Relative Strength vs SPY (day change % minus SPY's)", expanded=True):
             rs_df = (
                 df[["ticker", "rs_vs_spy"]]
@@ -836,7 +839,15 @@ def _render_results_view(
                 .rename(columns={"rs_vs_spy": "RS vs SPY (%)"})
                 .sort_values("RS vs SPY (%)", ascending=False)
             )
-            st.bar_chart(rs_df.set_index("ticker"), height=220)
+            # Not st.bar_chart: it re-sorts the tickers alphabetically.
+            st.altair_chart(
+                alt.Chart(rs_df, height=220).mark_bar().encode(
+                    x=alt.X("ticker:N", sort=None, title=None),
+                    y=alt.Y("RS vs SPY (%):Q", title=None),
+                    tooltip=["ticker:N", alt.Tooltip("RS vs SPY (%):Q", format="+.2f")],
+                ),
+                use_container_width=True,
+            )
             spy_chg = df["spy_change_pct"].dropna()
             if len(spy_chg):
                 st.caption(f"SPY day change: {spy_chg.iloc[0]:+.2f}%. Positive RS = outperforming the market today.")
@@ -1102,8 +1113,8 @@ _PICK_COLUMN_CONFIG = {
         "rec price", help="Close the ML models predicted from (the prior session's close, "
                           "from SQL Server) — the price at recommendation"),
     "today_direction": st.column_config.TextColumn(
-        "today", help="Latest scanned price vs rec price. Compare with ML signal: "
-                      "a BUY that is ▲ UP / a SELL that is ▼ DOWN is moving the predicted way"),
+        "today", help="Latest price vs rec price, same as the chart above. A BUY that is ▲ UP "
+                      "or a SELL that is ▼ DOWN is moving the predicted way; under ±0.15% is flat"),
     "ml_rank": st.column_config.NumberColumn(
         "rank", help="Rank within its price bucket and side (1 = highest classifier confidence)"),
     "ml_conf_pct": st.column_config.TextColumn(
@@ -1147,18 +1158,119 @@ def _intraday_confirms(trade_signal, ml_side: str) -> str:
     return "—"
 
 
-def _today_direction(last, rec_price) -> str:
-    """▲ UP / ▼ DOWN / ▬ FLAT with % change of the latest price vs the rec price."""
+def _today_direction(move_pct, status) -> str:
+    """▲ UP / ▼ DOWN / ▬ FLAT with the % move since the rec price."""
+    if status is None:
+        return "—"
+    arrow = "▬ FLAT" if status == "flat" else ("▲ UP" if move_pct > 0 else "▼ DOWN")
+    return f"{arrow} {round(move_pct, 2) + 0.0:+.2f}%"  # + 0.0 turns -0.0 into 0.0
+
+
+@st.cache_data(ttl=3600, max_entries=8, show_spinner=False)
+def _pick_marks_cached(tickers: tuple, source_date, bucket: str) -> dict:
+    """Live prices for the picks, refetched once per ``bucket``. {} on failure, which
+    is cached too — an outage must not re-hit the API on every rerun."""
+    from stocks.today_picks import fetch_pick_marks
     try:
-        last, rec_price = float(last), float(rec_price)
-    except (TypeError, ValueError):
-        return "—"
-    if not rec_price or last != last or rec_price != rec_price:
-        return "—"
-    pct = (last - rec_price) / rec_price * 100.0
-    if abs(pct) < 0.005:
-        return "▬ FLAT 0.00%"
-    return f"{'▲ UP' if pct > 0 else '▼ DOWN'} {pct:+.2f}%"
+        return fetch_pick_marks(tickers, source_date)
+    except Exception:
+        return {}
+
+
+# Result colours. Not green/red: in this tab those already mean BUY/SELL.
+_PROGRESS_COLORS = {"as predicted": "#257de0", "against": "#f47230", "flat": "#9a9a9a"}
+
+
+def _render_pick_progress(df: pd.DataFrame, source_date, as_of, spy_move, live: bool) -> None:
+    """Predicted vs actual direction since each pick was made: one panel per
+    predicted side, bars showing the real move, coloured by whether it agrees."""
+    from stocks.today_picks import HOLD_SESSIONS, sessions_since
+
+    with st.expander("Predicted vs actual direction (% move since the pick)", expanded=True):
+        as_of_et = as_of.astimezone(US_EASTERN) if as_of else None
+        session = sessions_since(source_date, as_of_et.date()) if as_of_et else 0
+        if not session and not live:
+            st.info("Live prices are unavailable, and the last picks scan is from before these "
+                    "picks started trading. Click **▶ Re-scan picks** to try again.")
+            return
+        if not session:
+            st.info(
+                f"Nothing to compare yet: these picks were made from the {source_date or 'latest'} "
+                "close and no price has printed since. The chart fills in once the market opens."
+            )
+            return
+        data = df.dropna(subset=["move_pct"])
+        if data.empty:
+            st.info("No current prices for these picks.")
+            return
+
+        counts = data["pick_status"].value_counts()
+        st.markdown(
+            " &nbsp;·&nbsp; ".join(
+                f'<span style="color:{color}">■</span> **{counts.get(status, 0)}** {status}'
+                for status, color in _PROGRESS_COLORS.items()
+            ),
+            unsafe_allow_html=True,
+        )
+
+        data = data.assign(vs_spy=data["move_pct"] - spy_move if spy_move is not None else None)
+        # Both panels share one scale, so a bar means the same thing on either side.
+        lo, hi = min(0.0, data["move_pct"].min()), max(0.0, data["move_pct"].max())
+        pad = (hi - lo) * 0.06 or 0.5
+        domain = [lo - pad if lo < 0 else 0.0, hi + pad if hi > 0 else 0.0]
+        tooltip = [
+            alt.Tooltip("ticker:N", title="Ticker"),
+            alt.Tooltip("company_name:N", title="Company"),
+            alt.Tooltip("pick_status:N", title="Result"),
+            alt.Tooltip("move_pct:Q", title="Move since pick %", format="+.2f"),
+            alt.Tooltip("rec_price:Q", title="Pick price", format=",.2f"),
+            alt.Tooltip("mark:Q", title="Price now", format=",.2f"),
+            alt.Tooltip("ml_conf_pct:Q", title="Classifier confidence %", format=".1f"),
+            alt.Tooltip("ai_7d_pct:Q", title="AI 7-day forecast %", format="+.2f"),
+        ]
+        if spy_move is not None:
+            tooltip.insert(4, alt.Tooltip("vs_spy:Q", title="Move vs SPY %", format="+.2f"))
+
+        is_buy = data["ml_signal"].str.contains("BUY")
+        panels = [(title, went, part) for title, went, part in (
+            ("▲ BUY picks", "up", data[is_buy]), ("▼ SELL picks", "down", data[~is_buy]),
+        ) if len(part)]
+        # Width follows the number of bars. The titles stay short because one that
+        # wraps in the narrow panel pushes the two zero lines out of step.
+        widths = [max(len(part), len(data) * 0.22) for _title, _went, part in panels]
+        for col, (title, went, part) in zip(st.columns(widths), panels):
+            right = int((part["pick_status"] == "as predicted").sum())
+            col.markdown(f"**{title}** · {right} of {len(part)} {went}")
+            base = alt.Chart(part.sort_values("move_pct", ascending=False), height=240)
+            bars = base.mark_bar(
+                cornerRadiusEnd=4, size=alt.expr("min(28, bandwidth('x') * 0.75)"),
+            ).encode(
+                x=alt.X("ticker:N", sort=None, title=None),
+                y=alt.Y("move_pct:Q", title=None, scale=alt.Scale(domain=domain, nice=False),
+                        axis=alt.Axis(labelExpr="format(datum.value, datum.value ? '+~g' : 'd') + '%'",
+                                      tickCount=6)),
+                color=alt.Color("pick_status:N", legend=None, scale=alt.Scale(
+                    domain=list(_PROGRESS_COLORS), range=list(_PROGRESS_COLORS.values()))),
+                tooltip=tooltip,
+            )
+            zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color="#808080").encode(y="y:Q")
+            col.altair_chart(bars + zero, use_container_width=True)
+
+        notes = [
+            f"From the {datetime.fromisoformat(source_date):%b %d} close to {as_of_et:%b %d %H:%M} ET",
+            f"session {session} of the {HOLD_SESSIONS}-session hold" if session <= HOLD_SESSIONS
+            else f"session {session}, past the {HOLD_SESSIONS}-session hold",
+        ]
+        if spy_move is not None:
+            notes.append(f"SPY {spy_move:+.2f}% over the same time")
+        caption = " · ".join(notes) + ". Judged on price alone"
+        caption += "; early moves are mostly noise." if session < HOLD_SESSIONS else "."
+        if not live:
+            caption += " Live prices are unavailable, so this uses the last picks scan."
+        unpriced = df.loc[df["move_pct"].isna(), "ticker"].tolist()
+        if unpriced:
+            caption += " No current price: " + ", ".join(unpriced) + "."
+        st.caption(caption)
 
 
 def _scan_picks(settings, storage: Storage, tickers: list, min_dollar_volume: float) -> None:
@@ -1187,7 +1299,7 @@ def _render_today_picks_tab(settings, storage: Storage, signal_mode: str,
                             min_dollar_volume: float) -> None:
     from stocks.today_picks import (
         PRICE_BUCKETS, PicksSourceError, expected_source_date, fetch_today_picks,
-        flatten_picks, is_stale, load_saved_picks, save_picks,
+        flatten_picks, is_stale, load_saved_picks, pick_progress, save_picks,
     )
 
     if not settings.picks_source_configured:
@@ -1290,9 +1402,18 @@ def _render_today_picks_tab(settings, storage: Storage, signal_mode: str,
     df["price_bucket"] = m.map(lambda p: p["bucket_label"])
     df["ml_signal"] = m.map(lambda p: "🟢 BUY" if p["side"] == "BUY" else "🔴 SELL")
     df["rec_price"] = m.map(lambda p: p.get("price"))
-    df["today_direction"] = [
-        _today_direction(last, rec) for last, rec in zip(df["last"], df["rec_price"])
+    # Progress since the pick, on live prices; the last picks scan if they can't be had.
+    marks = _pick_marks_cached(tuple(sorted(meta)), ml_date, _quote_cache_bucket())
+    live = bool(marks.get("last"))
+    df["mark"] = df["ticker"].map(marks["last"]) if live else df["last"]
+    marks_as_of = parse_ts(marks["as_of"] if live else df["as_of"].dropna().max())
+    progress = [
+        pick_progress(meta[t]["side"], rec, mark)
+        for t, rec, mark in zip(df["ticker"], df["rec_price"], df["mark"])
     ]
+    df["move_pct"] = [move for move, _status in progress]
+    df["pick_status"] = [status for _move, status in progress]
+    df["today_direction"] = [_today_direction(*p) for p in progress]
     df["ml_rank"] = m.map(lambda p: p["rank"])
     df["ml_conf_pct"] = m.map(lambda p: p.get("ml_confidence_pct"))
     df["ai_7d_pct"] = m.map(lambda p: p.get("ai_change_pct"))
@@ -1320,6 +1441,8 @@ def _render_today_picks_tab(settings, storage: Storage, signal_mode: str,
         st.info("No picks match these filters.")
         return
 
+    _render_pick_progress(df, ml_date, marks_as_of, marks.get("spy_move_pct"), live)
+
     _render_results_view(
         storage, df.reset_index(drop=True), signal_mode, storage.load_latest_scan_run("picks"),
         prefix="picks",
@@ -1327,6 +1450,7 @@ def _render_today_picks_tab(settings, storage: Storage, signal_mode: str,
         column_config=_PICK_COLUMN_CONFIG,
         extra_formats=_PICK_FORMATS,
         csv_name="today_picks.csv",
+        rs_chart=False,
     )
 
     missing = [t for t in meta if t not in set(r["ticker"] for r in snaps)]

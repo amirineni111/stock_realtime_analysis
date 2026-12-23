@@ -21,9 +21,10 @@ A near-real-time US stock screening dashboard built with Streamlit and free Yaho
 - **Real-time alerts**: each newly armed signal pops a dashboard toast and, if configured, a phone/desktop push (ntfy, Discord, Slack or any webhook). `scripts/run_alerts.py` scans headlessly on every 5m bar close, so alerts don't depend on a browser tab being open
 - **Historical replay backtester**: `scripts/backtest.py` runs the last ~60 sessions through the exact live scoring code and compares rule variants in a couple of minutes, instead of waiting weeks for forward-test results
 - **Calibration-driven guards** (from forward-test results): signals in the first hour after the open display but are not forward-tested as trades, and a STRONG signal stretched more than 2×ATR from its EMA20 downgrades to WATCH_ONLY instead of chasing
+- **Today Picks: predicted vs actual direction** — for the SQL Server ML picks, a chart of each pick's live % move *since the price it was made from*, BUY and SELL picks side by side, coloured by whether it is moving as predicted (moves under ±0.15% count as flat). Judged on price alone, with SPY's move over the same time shown for context
 - **Interactive results grid**: click a row to highlight it end-to-end and see its entry/stop/target/R:R at a glance; arrange/hide columns in any order you like (saved between sessions, "Reset to default" one click away)
 - **Market-hours aware**: phase badge (pre-market / regular / after-hours / closed); auto-refresh pauses off-hours unless overridden; manual scans always work against the last session's bars
-- **Efficient fetching**: 3 batched yfinance requests per scan regardless of watchlist size, with TTL caches on hourly/daily frames; the still-forming candle is dropped so signals never repaint
+- **Efficient fetching**: 3 batched yfinance requests per scan regardless of watchlist size, with TTL caches on hourly/daily frames; the still-forming candle is dropped so signals never repaint. If Yahoo leaves a recent session out of the daily history, that bar is rebuilt from 5m bars (one extra request), so "day change" is never silently measured over two days
 
 ## Quick start
 

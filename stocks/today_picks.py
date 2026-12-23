@@ -27,7 +27,9 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from .config import AppSettings
-from .market_hours import is_trading_day
+from .market_hours import US_EASTERN, is_trading_day
+from .tickers import BENCHMARK
+from .yf_client import YFClient
 
 # (key, label, lower_inclusive, upper_exclusive)
 PRICE_BUCKETS: List[Tuple[str, str, float, float]] = [
@@ -278,6 +280,71 @@ def fetch_today_picks(settings: AppSettings, per_side: int = 5) -> dict:
         "ml_date": ml_dates[-1] if ml_dates else None,
         "ai_date": ai_dates[-1] if ai_dates else None,
         "fetched_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+# ── Predicted vs actual direction ────────────────────────────────────────────
+
+# Moves smaller than this read as flat. The SQL Server close a pick was made from and
+# Yahoo's last 5m price of the same session already differ by up to ~0.14%.
+FLAT_PCT = 0.15
+# The classifier's horizon: its label is the 5-session return.
+HOLD_SESSIONS = 5
+
+AS_PREDICTED, AGAINST, FLAT = "as predicted", "against", "flat"
+
+# Dedicated client, same reason as paper._quote_client: keep other views' caches.
+_marks_client = YFClient()
+
+
+def pick_progress(side: str, rec_price, last) -> Tuple[Optional[float], Optional[str]]:
+    """
+    (% move since the pick price, whether that is the predicted direction).
+
+    Price only: a SELL is right when the price fell, whatever the market did.
+    (None, None) when either price is unusable.
+    """
+    rec, now = _f(rec_price), _f(last)
+    if not rec or now is None or rec != rec or now != now:
+        return None, None
+    move = (now - rec) / rec * 100.0
+    if abs(move) < FLAT_PCT:
+        return move, FLAT
+    return move, AS_PREDICTED if (move > 0) == (side == "BUY") else AGAINST
+
+
+def sessions_since(source_date: Optional[str], as_of: date) -> int:
+    """Which session after the pick's close ``as_of`` falls in: 1 = the first one,
+    0 = nothing has traded since the pick (or the pick date is unknown)."""
+    try:
+        d = date.fromisoformat(source_date or "")
+    except ValueError:
+        return 0
+    n = 0
+    while d < as_of:
+        d += timedelta(days=1)
+        n += is_trading_day(d)
+    return n
+
+
+def fetch_pick_marks(tickers: Iterable[str], source_date: Optional[str]) -> dict:
+    """
+    Latest price per pick from one batched 5m request:
+    ``{"last": {ticker: price}, "as_of": UTC-ISO or None, "spy_move_pct": float or None}``.
+
+    SPY rides along for context. Its base is its last 5m price on ``source_date``, so
+    the figure is None once the pick is older than the 5-day window.
+    """
+    bars = _marks_client.get_bars([*tickers, BENCHMARK], "5m")
+    spy = bars.pop(BENCHMARK, None) or []
+    base = [b.close for b in spy
+            if datetime.fromisoformat(b.timestamp).astimezone(US_EASTERN).date().isoformat()
+            == source_date]
+    stamps = [b[-1].timestamp for b in bars.values() if b]
+    return {
+        "last": {t: b[-1].close for t, b in bars.items() if b},
+        "as_of": max(stamps) if stamps else None,
+        "spy_move_pct": (spy[-1].close - base[-1]) / base[-1] * 100.0 if base else None,
     }
 
 

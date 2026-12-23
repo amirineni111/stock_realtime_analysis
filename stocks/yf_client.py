@@ -2,7 +2,7 @@ from __future__ import annotations
 import logging
 import threading
 import time as _time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Sequence
 
 import pandas as pd
@@ -10,7 +10,10 @@ import yfinance as yf
 from yfinance import shared as yf_shared
 from zoneinfo import ZoneInfo
 
+from .market_hours import recent_completed_sessions
 from .models import StockBar, StockQuote
+
+logger = logging.getLogger(__name__)
 
 US_EASTERN = ZoneInfo("America/New_York")
 
@@ -126,6 +129,44 @@ def _merge_retry(
     return pd.concat([keep, df_retry], axis=1).sort_index()
 
 
+# Completed sessions checked for a missing daily bar: what the "5d" window of 5m
+# bars always covers, even when today is one of the five.
+_REPAIR_SESSIONS = 4
+
+
+def _bar_date(bar: StockBar) -> date:
+    """US trading date of a bar."""
+    return datetime.fromisoformat(bar.timestamp).astimezone(US_EASTERN).date()
+
+
+def _missing_sessions(d_bars: List[StockBar], sessions: Sequence[date]) -> List[date]:
+    """Which of ``sessions`` have no daily bar. Sessions before the first bar are
+    not gaps (a new listing), and a ticker with no daily data has nothing to repair."""
+    if not d_bars:
+        return []
+    have = {_bar_date(b) for b in d_bars}
+    first = min(have)
+    return [d for d in sessions if d > first and d not in have]
+
+
+def _daily_from_intraday(m5_bars: List[StockBar], day: date) -> Optional[StockBar]:
+    """One session's daily bar rebuilt from its 5m bars; None if it didn't trade."""
+    session = [b for b in m5_bars if _bar_date(b) == day]
+    if not session:
+        return None
+    midnight = datetime(day.year, day.month, day.day, tzinfo=US_EASTERN)
+    return StockBar(
+        ticker=session[0].ticker,
+        timeframe="1d",
+        timestamp=midnight.astimezone(timezone.utc).isoformat(),
+        open=session[0].open,
+        high=max(b.high for b in session),
+        low=min(b.low for b in session),
+        close=session[-1].close,
+        volume=sum(b.volume for b in session),
+    )
+
+
 class YFClient:
     def __init__(self) -> None:
         self._cache: dict = {}  # interval -> (monotonic_ts, tickers_set, {ticker: [StockBar]})
@@ -196,10 +237,41 @@ class YFClient:
             sub = _slice_ticker(df, t)
             result[t] = _frame_to_bars(sub, t, interval, now_utc)
 
-        if ttl:
+        cacheable = True
+        if interval == "1d":
+            cacheable = self._repair_daily_gaps(result, now_utc)
+
+        if ttl and cacheable:
             with self._lock:
                 self._cache[interval] = (_time.monotonic(), set(tickers), result)
         return result
+
+    def _repair_daily_gaps(self, daily: Dict[str, List[StockBar]], now_utc: datetime) -> bool:
+        """
+        Fill recent sessions Yahoo left out of the daily history, in place, from 5m
+        bars. Without this the "previous close" silently becomes the one before: on
+        2026-12-23 the Dec 22 bar was missing for every ticker, so day change and
+        relative strength (and the score) were measured over two sessions.
+
+        Costs one batched request, and only when there is a gap. Returns False if
+        that request failed, so the caller doesn't cache the gap.
+        """
+        sessions = recent_completed_sessions(_REPAIR_SESSIONS, now_utc)
+        gaps = {t: missing for t, bars in daily.items()
+                if (missing := _missing_sessions(bars, sessions))}
+        if not gaps:
+            return True
+        try:
+            m5 = self.get_bars(list(gaps), "5m")
+        except DataFetchError as exc:
+            logger.warning("Daily bars missing for %d ticker(s), 5m repair failed: %s",
+                           len(gaps), exc)
+            return False
+        for t, missing in gaps.items():
+            rebuilt = [_daily_from_intraday(m5.get(t) or [], day) for day in missing]
+            daily[t] = sorted(daily[t] + [b for b in rebuilt if b is not None],
+                              key=lambda b: b.timestamp)
+        return True
 
     def get_quotes(self, tickers: Sequence[str]) -> List[StockQuote]:
         """Latest price per ticker from a batched 1m download (keeping the forming
